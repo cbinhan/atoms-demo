@@ -123,6 +123,7 @@ src/
     context/    builder.ts
     protocol/   file-stream-parser.ts  apply-changes.ts
     runtime/    contract.ts  assemble.ts  bridge.ts  bridge-messages.ts  static-check.ts
+                html-scan.ts（拼装与自检共用的标签扫描）  app-data.ts（父页面一侧的应用数据）
     sse/        events.ts  server.ts  client.ts
   middleware.ts（新版 Next.js 中可能叫 proxy.ts）
 public/vendor/  生成应用可用的第三方库（脚本复制，提交进仓库）
@@ -417,16 +418,20 @@ class FileStreamParser {
 ```
 
 - 增量解析，要能处理被切到两个 chunk 里的标签。
-- 属性支持单引号和双引号；容忍多余空白和 CRLF。
-- 去掉开标签后的第一个换行，以及闭标签前的最后一个换行。如果内容被 ``` 包裹，去掉首尾的 fence 行。
+- 属性支持单引号和双引号；容忍多余空白和 CRLF。输入先把 `\r\n` 和单独的 `\r` 统一成 `\n`。
+- 去掉开标签后的第一个换行，以及闭标签前的最后一个换行。如果内容被 ``` 包裹，去掉首尾的 fence 行；`.md` 文件除外，它本身可以以 fence 开头和结尾。
 - 遇到第一个 `</file>` 就结束当前文件。
+- 同一个文件的所有 `file_chunk` 拼起来严格等于 `file_end.content`：可能被裁掉的尾部（半个闭标签、末尾换行、收尾 fence）先扣住不发。
+- 标签外的文字：每一段在遇到下一个标签或结束时输出一个 `text` 事件，去掉首尾空白和只含 ``` 的行；纯空白不输出。
+- `<summary>` 里如果先出现了合法的 `<file path=…>` 或 `<delete …>`，说明那个 `<summary>` 只是说明文字里提到的，退回成普通文字，后面的文件照常解析。
 - 结束时若还有未闭合的文件，输出 `truncated: true`，按自检错误处理。
 - 单测要包含分块模糊测试：同一段输入，不管在哪个位置切成两块，或用固定种子随机切成多块，结果都必须与整块输入一致。
 
 **合并**：`protocol/apply-changes.ts` 中的 `applyChanges(prev, changes)` 是纯函数。
 
-- 规范化路径：去掉开头的 `./`，禁止绝对路径和 `..`。
-- 检查 §8.1 中的各项限制，超出时报错，不能静默截断。
+- 规范化路径：去掉开头的 `./`，禁止绝对路径和 `..`。路径的每一段只允许字母、数字、`.`、`_`、`-`，扩展名必须在 §8.1 的允许列表里。
+- 写入的内容统一成 `\n` 换行，保证静态自检、代码视图和拼装结果里的行号一致。
+- 检查 §8.1 中的各项限制（大小按 UTF-8 字节算），超出时报错，不能静默截断。报错方式是抛出 `ApplyChangesError`，它带有结构化的 `issues: Issue[]`（kind 为 `contract`），编排层可以把它们当作自检错误交给 Alex 修复。
 
 ---
 
@@ -472,13 +477,15 @@ assemble(files, { projectId, versionId, initialStore }) → { html, lineMap, war
 
 - 以 `index.html` 为基础；缺少时返回一个友好的错误页。
 - 引用本地文件的 `<link rel="stylesheet">` 替换成 `<style data-file>`。
-- 引用本地文件的 `<script src>` 替换成 `<script data-file>`，内联内容里的 `</script` 要转义成 `<\/script`。
-- `/vendor/` 下的引用保持不变；其他外部资源注释掉，并加一条 warning。
-- 在 `<head>` 最前面依次注入：
-  1. `<script>window.__ATOMS__={projectId,versionId,initialStore}</script>`
+- 引用本地文件的 `<script src>` 替换成 `<script data-file>`，内联内容里的 `</script` 要转义成 `<\/script`，`<!--` 要转义成 `\x3C!--`。后者是因为脚本里出现 `<!--` 加 `<script`（例如 HTML 模板字符串）时，浏览器会忽略后面真正的 `</script>`，把页面剩余部分吞掉。
+- `/vendor/` 下的引用只认白名单里的三个精确路径，保持不变（写成相对路径 `vendor/xxx.js` 的改成根路径）；其他外部资源和找不到的本地文件注释掉，并加一条 warning。查找本地文件前去掉 `?v=1` 这类后缀。
+- 带 `defer` 或 `async` 的本地脚本挪到 `</body>` 前，保持原顺序；vendor 标签上的 `defer`、`async` 去掉。内联脚本无法延迟执行，这样处理后执行顺序和原来一致。
+- `<img src>` 指向已存在的本地 `.svg` 时，改写成 data URI（srcdoc 里的相对路径会按父页面的地址去请求，加载不到）。
+- 在 `<head>` 最前面依次注入（没有 `<head>` 时依次回退到 `<html>` 之后、doctype 之后、文档开头）：
+  1. `<script>window.__ATOMS__=JSON.parse("…")</script>`，内容是 `{projectId,versionId,initialStore}`。JSON 以字符串字面量的形式写入，其中的 `<`、`>`、`&` 转义，存储数据里出现 `</script>` 也不会截断页面。
   2. bridge 脚本
-- 不要注入 `<base>`：它会把 `#/xxx` 这样的链接解析到父页面，导致 iframe 跳走。
-- `lineMap` 记录最终 HTML 中每一段来自哪个源文件。配套的 `mapLine(lineMap, line)` 返回 `{ file, line }`。
+- 不要注入 `<base>`：它会把 `#/xxx` 这样的链接解析到父页面，导致 iframe 跳走。用户 HTML 里自带的 `<base>` 也注释掉，并加一条 warning。
+- `lineMap` 记录最终 HTML 中每一段来自哪个源文件。配套的 `mapLine(lineMap, line)` 返回 `{ file, line }`，放在 `bridge-messages.ts`；平台注入的行（bridge 脚本等）返回 `null`。
 - 这是纯函数，要写单测。
 
 ### §8.4 iframe 与 Bridge
@@ -486,27 +493,28 @@ assemble(files, { projectId, versionId, initialStore }) → { html, lineMap, war
 **iframe**
 
 - `sandbox="allow-scripts allow-forms allow-modals allow-popups"`。永远不加 `allow-same-origin`、`allow-top-navigation`。
-- 用 srcdoc 加载，`key = versionId + refreshNonce`。
-- assemble 的结果按 `versionId` 做 memo，避免无关状态变化导致 iframe 重载。
+- 用 srcdoc 加载，`key = scope + versionId + refreshNonce + 自重载次数`。
+- assemble 只在这个 key 对应的文档挂载时执行一次（相当于按 `versionId` 做 memo），避免无关状态变化导致 iframe 重载；`refreshNonce` 变化时重新拼装，这样才能带上最新的应用数据。
+- 组件只在浏览器里渲染（`use(browser())` + `<Suspense>`），因为拼装需要读取 localStorage 里的应用数据。
 
 **Bridge 脚本**
 
 - 由 `runtime/bridge.ts` 的 `buildBridgeScript()` 生成。
 - 写成 ES5 风格的 IIFE，不依赖任何外部库，在用户脚本之前执行。
-- 发给父页面的每条消息都带 `__atoms: 1`。
+- 发给父页面的每条消息都带 `__atoms: 1` 和 `doc`。`doc` 是每个文档加载时生成的随机标识。
 
 | type | 字段 | 触发时机 |
 |---|---|---|
 | `ready` | `versionId` | DOMContentLoaded |
-| `error` | `message, line?, col?, stack?` | `window.onerror` |
+| `error` | `message, line?, col?, stack?` | `window` 的 `error` 事件。只有错误发生在本文档的内联脚本里时才带 `line`、`col`；vendor 库内部的错误不带，避免映射到错误的用户文件 |
 | `rejection` | `message, stack?` | `unhandledrejection` |
 | `storage` | `op: 'set' \| 'remove' \| 'clear', key?, value?` | localStorage shim 的写操作 |
 
 **storage shim**
 
 - 无条件安装，初始数据来自 `window.__ATOMS__.initialStore`。
-- 完整实现 `getItem`、`setItem`、`removeItem`、`clear`、`key`、`length`。
-- 总量超过 1MB 时拒绝写入，并输出 `console.warn`。
+- 完整实现 `getItem`、`setItem`、`removeItem`、`clear`、`key`、`length`。key 和 value 先转成字符串。
+- 总量（所有 key 和 value 的字符数之和）超过 1MB 时拒绝写入，并输出 `console.warn`。
 
 **父页面**（`hooks/use-preview-bridge.ts`）
 
@@ -515,10 +523,12 @@ assemble(files, { projectId, versionId, initialStore }) → { html, lineMap, war
   - `event.origin === 'null'`
   - `data.__atoms === 1`
   - 通过 zod 校验（schema 放在 `bridge-messages.ts`）
-- 用 `lineMap` 把错误行号映射回 `文件:行号`，按 `message + file + line` 去重。
-- 应用数据存到主站自己的 localStorage，key 为 `atoms:appdata:<scope>`，写入做 300ms 防抖。scope 规则：
+- 用 `lineMap` 把错误行号映射回 `文件:行号`，按 `message + file + line` 去重。`rejection` 没有行号，取 stack 里第一个能映射到用户文件的位置。
+- 应用数据存到主站自己的 localStorage，key 为 `atoms:appdata:<scope>`，写入做 300ms 防抖，页面隐藏或卸载时立刻落盘。scope 规则：
   - 工作区里用 `projectId`；
   - 发布页用 `pub:<slug>`。
+- 父页面自己再校验一次 1MB 上限，并限制序列化后的长度：iframe 里的代码可以绕过 shim 直接发消息，不能让一个 scope 占满整个站点的配额。写入失败要报出来，不能静默吞掉。
+- 记住每次挂载收到的第一个 `doc`。之后出现不同的 `doc`，说明应用自己重载了页面（例如 `location.reload()`）：重载出来的文档带的是拼装时写死的旧数据，所以忽略它的消息，并用最新数据重新挂载 iframe。
 
 ```ts
 type Issue = {
@@ -538,7 +548,8 @@ type Issue = {
 - `index.html` 必须存在。
 - HTML 引用的本地文件必须存在。
 - 用 acorn（`ecmaVersion: 'latest'`，`sourceType: 'script'`）解析每个 `.js` 文件和 HTML 中的内联 script。
-- 出现 `type="module"`、`import`/`export`，或引用了非 `/vendor` 的外部资源，都算错误。
+- 出现 `type="module"`、`import`/`export`（含动态 `import()`）、`<base>`，或引用了非 `/vendor` 的外部资源（HTML 标签，以及 CSS 里的 `url()` 和 `@import`），都算错误。
+- 存在但没有被 `index.html` 引用的 `.js`、`.css` 文件给一条 warning。
 
 ### §8.6 运行错误修复
 
