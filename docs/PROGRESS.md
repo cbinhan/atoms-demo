@@ -90,10 +90,8 @@
     - Todo 的“重置并刷新”（应用内 `localStorage.clear()` + `location.reload()`）：预览回到初始的 2 条示例数据，已持久化的数据同步更新。
     - 图表：Chart.js 4.6.2 正常绘制，没有运行问题。
     - 故意出错：显示 2 条问题，第一条是 `js/app.js:14`（`undefinedFn()` 所在行），第二条 rejection 定位到 `js/app.js:11`。
-  - 还需要你在浏览器里复核一遍（`pnpm dev` 后打开）：
-    1. `http://localhost:3000/dev/runtime-lab#todo`：样式和图标正常；添加一条待办，整页刷新，数据还在。
-    2. `#chart`：图表正常渲染。
-    3. `#error`：“映射后的问题”显示 2 条，第一条与页面上标注的预期位置一致（显示“✓ 一致”）。
+  - 你已在浏览器里复核（2026-12-04，`http://localhost:3000/dev/runtime-lab`）：`#todo`、`#chart`、`#error` 三项都正常。
+  - 复核后的调整：图表示例里折线原先被柱子挡住，给数据集加了 `order`，让折线画在柱子上层（只改示例，不涉及运行时）。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）

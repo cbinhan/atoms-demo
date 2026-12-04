@@ -236,7 +236,8 @@ const CHART_FILES: Record<string, string> = {
           label: "支出（元）",
           data: [2400, 3100, 2750, 3900, 3300, 2950],
           backgroundColor: "#6366f1",
-          borderRadius: 6
+          borderRadius: 6,
+          order: 1
         },
         {
           type: "line",
@@ -244,14 +245,26 @@ const CHART_FILES: Record<string, string> = {
           data: [3000, 3000, 3000, 3500, 3500, 3500],
           borderColor: "#f59e0b",
           backgroundColor: "#f59e0b",
-          tension: 0.3
+          tension: 0.3,
+          // 数值小的画在上层：折线压在柱子上面。
+          order: 0
         }
       ]
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      plugins: { legend: { position: "bottom" } },
+      plugins: {
+        legend: {
+          position: "bottom",
+          // order 也会改变图例顺序，这里按数据集原来的顺序排回去。
+          labels: {
+            sort: function (a, b) {
+              return a.datasetIndex - b.datasetIndex;
+            }
+          }
+        }
+      },
       scales: { y: { beginAtZero: true } }
     }
   });
