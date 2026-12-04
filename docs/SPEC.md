@@ -113,19 +113,22 @@
 src/
   app/          page.tsx  project/[id]/page.tsx  p/[slug]/page.tsx  dev/runtime-lab/page.tsx  api/…
   components/   ui/（shadcn） home/ chat/ workspace/ preview/（preview-frame.tsx） common/
-  hooks/        use-run.ts  use-preview-bridge.ts
+  hooks/        use-run.ts  use-preview-bridge.ts  use-versions.ts（查看与恢复版本）
   stores/       workspace-store.ts
   lib/
     env.ts  identity.ts  ratelimit.ts  slug.ts  text.ts
     api-error.ts（统一错误格式）  api-server.ts（路由共用的小工具）  workspace.ts（加载工作区数据）
     run-signal.ts（run 的中止信号：客户端断开或软超时）
+    versions.ts（恢复版本：不是 run，依赖注入 repo）
     db/         schema.ts  client.ts  repo.ts
     llm/        types.ts（真实与 mock 共用的接口）  provider.ts  models.ts  structured.ts  mock.ts  mock-app.ts
     agents/     orchestrator.ts  mike.ts  alex.ts  turn.ts  schemas.ts  plan.ts  prompts/
+                fix-request.ts（修复请求在聊天里的文字、发给服务端的请求体，前后端共用）
     context/    builder.ts
     protocol/   file-stream-parser.ts  apply-changes.ts
     runtime/    contract.ts  assemble.ts  bridge.ts  bridge-messages.ts  static-check.ts
                 html-scan.ts（拼装与自检共用的标签扫描）  app-data.ts（父页面一侧的应用数据）
+                runtime-issues.ts（运行错误的判定窗口，§8.6）
     sse/        events.ts  server.ts  client.ts
   middleware.ts（新版 Next.js 中可能叫 proxy.ts）
 public/vendor/  生成应用可用的第三方库（脚本复制，提交进仓库）
@@ -182,7 +185,7 @@ docs/
   - 由部分唯一索引 `runs_one_running_per_project_idx`（`project_id`，条件 `status = 'running'`）保证。创建 run 时先把同项目的僵尸标成 failed 再插入；唯一约束冲突表示已有 run 在跑，接口返回 409 `busy`。
   - run 的终态只在它仍是 running 时写入，迟到的写入不会覆盖已有的终态。
 - 消息的 `created_at` 由应用侧生成，同一个 run 内严格递增。原因：同一个 batch 里的语句共用数据库的 `now()`，交给数据库生成的话，一起写入的消息没有先后。id 也在应用侧生成，这样 `agent.started` 里的 `messageId` 就是落库后的 id。
-- 版本只增不删。恢复的做法是把旧快照复制成一个新版本。
+- 版本只增不删。恢复的做法是把旧快照复制成一个新版本。恢复不是 run：它的版本卡片消息 `run_id` 为空。
 - `current_version_id` 和 `published_version_id` 必须属于同一个项目。这两列不设外键（和 versions 互相引用会形成循环外键），由 repo 层保证；`messages.run_id`、`runs.version_id` 同样不设外键。
 
 ## §4 匿名身份与权限
@@ -237,16 +240,17 @@ orchestrator 通过依赖注入接收 `llm`、`repo`、`emit`，这样可以用 
 
 ```text
 如果 trigger == 'fix'：
-    跳过 Mike，由 issues 生成 brief
+    项目还没有版本 → 失败（validation_error，不可重试）
+    跳过 Mike；Alex 第一轮就是修复：上下文按 §5.4 的“修复”列，任务是请求里的 issues
 否则：
     decision = Mike(context)
     如果项目还没有版本：强制 intent = create（decision 里没有 brief 时用用户原话，没有标题时保留临时标题）
     如果项目已有版本而 intent = create：改成 edit（否则每条后续消息都会覆盖标题和计划）
     create   → 写入 title、icon、plan，发送 project.updated
-    edit     → 用 mergePlan 合并新需求
+    edit     → 用 mergePlan 合并新需求（brief 为空时用用户原话）
     question → 展示 reply，然后结束，不产出版本
 
-Alex(context) → 流式解析 → applyChanges → staticCheck
+Alex(context) → 流式解析 → applyChanges（在当前版本的文件上合并）→ staticCheck
     如果有错误且本次 run 还没修过 → Alex 修复一轮 → 再 applyChanges → 再 staticCheck
     创建版本。仍有错误也照常创建，把问题存进 versions.issues，并在聊天里提示
     更新 current_version_id，发送 version.created
@@ -261,7 +265,9 @@ Alex(context) → 流式解析 → applyChanges → staticCheck
 - 修复轮自己出错或超时：保留第一轮的结果，带着问题创建版本。用户主动停止则整个 run 取消，不产出版本。
 - 修复后仍超出 §8.1 的文件数量或大小限制：无法得到合规的文件表，run 失败并说明原因（§7 的“不能静默截断”优先于“照常创建”）。
 - 版本、项目的 `current_version_id` 与 plan、Alex 的消息、版本消息、run 的终态在一个 batch 里写入，要么都有要么都没有。开始提交后不再响应取消。
-- 版本的摘要取第一轮的 `<summary>`（它描述应用本身；修复轮的摘要只说明修了什么）。
+- 版本的摘要取第一轮的 `<summary>`（它描述应用本身；修复轮的摘要只说明修了什么）。fix run 的第一轮就是修复，摘要说明修了什么。没有 `<summary>` 时按来源用默认摘要。
+- edit 合并后的计划只在内存里交给 Alex，和版本在同一个 batch 里落库：Alex 失败时计划里不会多出没有实现的需求。Mike 的 edit 消息是 `kind=text`（只有 reply，没有计划卡片）。
+- 版本的 `source`：create → `generate`，edit → `edit`，fix → `fix`。
 
 ### §5.4 上下文
 
@@ -279,7 +285,8 @@ Alex(context) → 流式解析 → applyChanges → staticCheck
 
 补充规则：
 
-- Alex 的“本轮任务”同时包含 Mike 的 brief 和用户原话，避免 brief 丢失细节。
+- Alex 的“本轮任务”同时包含 Mike 的 brief 和用户原话，避免 brief 丢失细节。修改已有项目时还列出 Mike 的 `targetFiles`（只列存在的文件），并强调“只输出需要改动的文件，没有改动的文件会原样保留，删除用 `<delete>`，保留已有功能”。
+- “修复”列的问题标题区分来源：自检发现的问题，或预览运行时报出的错误（fix run）。fix 请求带了 `message` 时作为“用户补充”放进本轮任务。
 - “最近 3 轮”按 run 分组，不包含当前这一轮，也不包含没有任何 agent 结果的 run（失败或被停止的尝试不占名额）。Mike 直接回答的那一轮标注为“没有改动代码”。用户原话按字符（码点）截断。
 - Mike 的上下文里写明项目是否已有版本及当前版本号。
 
@@ -335,11 +342,11 @@ reply 使用用户的语言，用一两句话说明你的安排；intent=questio
 ```
 POST   /api/projects                            {prompt} → {id}
 GET    /api/projects                            我的项目
-GET    /api/projects/:id                        项目 + 消息 + 当前版本文件 + activeRun（仅所有者）
+GET    /api/projects/:id                        项目 + 消息 + 当前版本文件 + 版本列表（不含文件）+ activeRun（仅所有者）
 POST   /api/projects/:id/runs                   发起 run，返回 SSE 流（§6.2）
 GET    /api/projects/:id/versions               版本列表（不含文件内容）
 GET    /api/projects/:id/versions/:vid          某个版本的文件
-POST   /api/projects/:id/versions/:vid/restore  恢复为新版本
+POST   /api/projects/:id/versions/:vid/restore  恢复为新版本，返回新版本、文件、项目和版本卡片消息；有 running 的 run 时 409 busy
 POST   /api/projects/:id/publish                发布或更新发布
 DELETE /api/projects/:id/publish                下线
 GET    /api/health
@@ -356,6 +363,8 @@ type RunRequest = {
 ```
 
 runs 路由的配置：`maxDuration = 300`，内部软超时为 280 秒。运行时是 Node.js：已安装的 Next.js 开启 cacheComponents 后不允许导出 `runtime`，Node.js 本来就是默认值。
+
+`GET /api/projects/:id` 带上版本列表，版本 Tab 不需要单独加载；之后由 `version.created` 和恢复的返回值增量更新。`GET /versions` 仍然提供。
 
 `GET /api/projects/:id` 里的 `activeRun` 是仍在运行的 run（`{ id, startedAt }` 或 null），客户端据此判断是否要等待（见 §6.3）。`POST /api/projects` 用 prompt 的前 20 个字作为临时标题，Mike 定名后覆盖。
 
@@ -403,7 +412,7 @@ DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`mess
 2. 检查归属。
 3. 限流（§10）。
 4. 检查并发：已有 running 的 run 时返回 409 `busy`。
-5. 创建 run，用户消息落库。
+5. 创建 run，用户消息落库。`trigger='fix'` 时也落库一条用户消息，内容由 `fixRequestText(issues, message)` 生成（“请修复以下 N 个问题：”加逐条 `文件:行号 message`），这样聊天里看得到这次修复是谁、为什么发起的，它也会进入后续轮次的“最近 3 轮”。客户端发出请求时先显示同样的文字。
 6. 每个 agent 结束时，它的消息落库。
 7. 产出版本时，先写库再发 `version.created`。
 8. 最后更新 run 的状态。
@@ -589,13 +598,24 @@ type Issue = {
 - 预览加载新版本后，`ready` 之前和之后 4 秒内出现的 `error`、`rejection` 视为运行错误。
 - 出现运行错误时，预览下方显示问题条：问题数量；展开后逐条列出 `文件:行号` 和 message；带一个“让 Alex 修复”按钮。
 - 点击按钮后发起 `trigger='fix'` 的 run：跳过 Mike；Alex 的上下文按 §5.4 的“修复”列构建；产出的版本 `source='fix'`。
+- 判定逻辑在 `runtime/runtime-issues.ts`（纯函数）：问题按文档（版本 + 刷新次数）归属，换了文档就清空；同一文档内按 `message + file + line` 去重，最多 20 条；应用自己重载后再次 `ready` 会重新开始 4 秒窗口。
+- 发起修复时最多带 10 条，去掉 `stack`（上下文用不到）。
+- 只读查看旧版本时，问题条照常显示，但不提供修复按钮（修复只作用于当前版本）。
+- 自检后仍有遗留问题的版本（`versions.issues`），Alex 的消息里列出问题；该版本是当前版本时提供同样的“让 Alex 修复”按钮。
 
 ---
 
 ## §9 版本与发布
 
 - **版本列表**：按版本号倒序，标出当前版本。“查看”进入只读模式：预览和代码都切到该版本，顶部显示“正在查看 v3 · 回到最新 · 恢复此版本”。
+  - 查看当前版本等于回到最新。发送消息或发起修复时自动回到最新。
+  - 预览的应用数据 scope 仍是 `projectId`，所以切换版本时应用数据保留。
+  - 版本文件按 id 缓存在客户端（版本不会再变）。
 - **恢复**：把旧快照复制成新版本，`source='restore'`，摘要写“恢复自 v3”，并设为当前版本。
+  - 逻辑在 `lib/versions.ts` 的 `restoreVersion`；不是 run，不调用模型。
+  - 复制 `files` 和 `issues`；plan 的文件列表按恢复后的文件同步，需求不变；写一条版本卡片消息（`run_id` 为空）。新版本、项目和消息在一个 batch 里写入（`commitVersion` 的 `runId` 为 null）。
+  - 有 running 的 run 时返回 409 `busy`（否则 run 提交时会覆盖恢复结果）；版本号唯一约束冲突（例如连点两次）也返回 409。
+  - 客户端在生成进行中、或恢复请求还没返回时，不允许恢复和发送。
 - **发布**：
   - 第一次发布时生成 slug：`<标题的 ascii 化结果，没有则用 app>-<6 位 nanoid>`，全部小写。生成逻辑放在 `lib/slug.ts`，是纯函数，要写单测。
   - 设置 `published_version_id = current_version_id`。
@@ -631,7 +651,7 @@ type Issue = {
 - 解析器（含分块模糊测试）、applyChanges、assemble（含 lineMap）、bridge 消息 schema、staticCheck
 - mergePlan、上下文构建、slug、限流计算
 - SSE 客户端解析
-- orchestrator：用 fake 的 llm 和 repo 测以下场景：create、edit、question、自检后修复、fix 触发
+- orchestrator：用 fake 的 llm 和 repo 测以下场景：create、edit、question、自检后修复、fix 触发；恢复（`lib/versions.ts`）会创建新版本
 
 **Mock LLM（`MOCK_LLM=1`）**
 
