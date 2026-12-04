@@ -55,7 +55,7 @@
 
 ### §1.1 主流程
 
-1. 首页输入一句话（或点一个示例）→ `POST /api/projects` 创建项目 → 跳转工作区，自动开始第一次生成。
+1. 首页输入一句话（点一个示例会把它填进输入框，可以先改再发）→ `POST /api/projects` 创建项目 → 跳转工作区，自动开始第一次生成。
 2. Mike 产出计划（标题、需求清单、文件规划、给 Alex 的 brief）→ 聊天里显示计划卡片。
 3. Alex 流式写文件（在代码 Tab 能看到文件逐个出现）→ 自检 → 有问题自动修一轮 → 创建 v1 → 预览刷新。
 4. 用户继续发消息：Mike 判断这是提问（直接回答，不改代码）还是修改（交给 Alex，产出新版本）。
@@ -112,14 +112,15 @@
 ```
 src/
   app/          page.tsx  project/[id]/page.tsx  p/[slug]/page.tsx  dev/runtime-lab/page.tsx  api/…
-  components/   ui/（shadcn） chat/ workspace/ preview/（preview-frame.tsx） common/
+  components/   ui/（shadcn） home/ chat/ workspace/ preview/（preview-frame.tsx） common/
   hooks/        use-run.ts  use-preview-bridge.ts
   stores/       workspace-store.ts
   lib/
-    env.ts  identity.ts  ratelimit.ts  slug.ts
+    env.ts  identity.ts  ratelimit.ts  slug.ts  text.ts
+    api-error.ts（统一错误格式）  api-server.ts（路由共用的小工具）  workspace.ts（加载工作区数据）
     db/         schema.ts  client.ts  repo.ts
-    llm/        provider.ts  models.ts  structured.ts  mock.ts
-    agents/     orchestrator.ts  mike.ts  alex.ts  schemas.ts  plan.ts  prompts/
+    llm/        types.ts（真实与 mock 共用的接口）  provider.ts  models.ts  structured.ts  mock.ts  mock-app.ts
+    agents/     orchestrator.ts  mike.ts  alex.ts  turn.ts  schemas.ts  plan.ts  prompts/
     context/    builder.ts
     protocol/   file-stream-parser.ts  apply-changes.ts
     runtime/    contract.ts  assemble.ts  bridge.ts  bridge-messages.ts  static-check.ts
@@ -128,7 +129,8 @@ src/
   middleware.ts（新版 Next.js 中可能叫 proxy.ts）
 public/vendor/  生成应用可用的第三方库（脚本复制，提交进仓库）
 scripts/        copy-vendor.mjs
-tests/unit/
+tests/unit/     tests/helpers/（内存版 repo、脚本化的 fake LLM）
+vercel.json     给 runs 路由开启请求取消（§6.3）
 docs/
 ```
 
@@ -176,6 +178,9 @@ docs/
 **不变量**
 
 - 同一个项目同一时间最多只有一个 running 的 run。超过 6 分钟仍是 running 的视为僵尸，标记为 failed。
+  - 由部分唯一索引 `runs_one_running_per_project_idx`（`project_id`，条件 `status = 'running'`）保证。创建 run 时先把同项目的僵尸标成 failed 再插入；唯一约束冲突表示已有 run 在跑，接口返回 409 `busy`。
+  - run 的终态只在它仍是 running 时写入，迟到的写入不会覆盖已有的终态。
+- 消息的 `created_at` 由应用侧生成，同一个 run 内严格递增。原因：同一个 batch 里的语句共用数据库的 `now()`，交给数据库生成的话，一起写入的消息没有先后。id 也在应用侧生成，这样 `agent.started` 里的 `messageId` 就是落库后的 id。
 - 版本只增不删。恢复的做法是把旧快照复制成一个新版本。
 - `current_version_id` 和 `published_version_id` 必须属于同一个项目。这两列不设外键（和 versions 互相引用会形成循环外键），由 repo 层保证；`messages.run_id`、`runs.version_id` 同样不设外键。
 
@@ -218,10 +223,11 @@ type ProjectPlan = {          // 存在 projects.plan 里
 };
 ```
 
-- `agents/plan.ts` 中的 `mergePlan(plan, decision, fileChanges)` 是纯函数，要写单测。它负责：
-  - 分配需求 id；
-  - 对需求去重；
-  - 同步 Alex 新增或删除的文件（新增文件的 purpose 为空）。
+- `agents/plan.ts` 中的 `mergePlan(plan, decision, filePaths)` 是纯函数，要写单测。它负责：
+  - 分配需求 id：create 时从 R1 重新编号；edit 时接着已有的最大编号往后排，id 不复用；
+  - 对需求去重：去掉空白和句末标点、忽略大小写后相同的算同一条；超过 40 条时保留最新的 40 条；
+  - 同步文件：第三个参数是合并后项目里实际存在的文件路径。计划里有但不存在的文件删掉（包括 Mike 规划了、Alex 没写的），新出现的文件以空 purpose 加入。
+- 交给模型的 schema（`mikeOutputSchema`）所有字段必填，可选字段用 null 表示，这样能用于严格的结构化输出；拿到后由 `normalizeDecision` 归一化成上面的 `MikeDecision`（标题截到 12 字、icon 取第一个字符、需求去重后最多 8 条、路径规范化并丢弃不合法的）。
 - 结构化输出优先用 AI SDK 的对象生成 API。模型不支持时，退化为“只输出 JSON → zod 校验 → 失败后带着错误信息重试一次”。这部分封装在 `llm/structured.ts`。
 
 ### §5.3 编排流程（`agents/orchestrator.ts`）
@@ -233,7 +239,8 @@ orchestrator 通过依赖注入接收 `llm`、`repo`、`emit`，这样可以用 
     跳过 Mike，由 issues 生成 brief
 否则：
     decision = Mike(context)
-    如果项目还没有版本：强制 intent = create
+    如果项目还没有版本：强制 intent = create（decision 里没有 brief 时用用户原话，没有标题时保留临时标题）
+    如果项目已有版本而 intent = create：改成 edit（否则每条后续消息都会覆盖标题和计划）
     create   → 写入 title、icon、plan，发送 project.updated
     edit     → 用 mergePlan 合并新需求
     question → 展示 reply，然后结束，不产出版本
@@ -244,6 +251,16 @@ Alex(context) → 流式解析 → applyChanges → staticCheck
     更新 current_version_id，发送 version.created
     用 mergePlan 同步文件变化
 ```
+
+自检与修复的细则：
+
+- 自检的错误包括 `staticCheck` 的错误、`applyChanges` 报出的限制问题、路径不合法的文件（丢弃并记为问题）、被截断的文件，以及输出因长度上限中断且没有 `<summary>` 的情况。静态自检只解析 js 和 css，截断的 html 靠后两项发现。
+- Alex 第一轮一个文件都没写：run 直接失败（`llm_error`，可重试），不进修复轮。
+- 距软超时不足 90 秒时跳过修复轮，带着问题创建版本。
+- 修复轮自己出错或超时：保留第一轮的结果，带着问题创建版本。用户主动停止则整个 run 取消，不产出版本。
+- 修复后仍超出 §8.1 的文件数量或大小限制：无法得到合规的文件表，run 失败并说明原因（§7 的“不能静默截断”优先于“照常创建”）。
+- 版本、项目的 `current_version_id` 与 plan、Alex 的消息、版本消息、run 的终态在一个 batch 里写入，要么都有要么都没有。开始提交后不再响应取消。
+- 版本的摘要取第一轮的 `<summary>`（它描述应用本身；修复轮的摘要只说明修了什么）。
 
 ### §5.4 上下文
 
@@ -259,7 +276,13 @@ Alex(context) → 流式解析 → applyChanges → staticCheck
 | 最近 3 轮摘要（用户原话截断到 500 字 + Alex 的 summary） | ✓ | ✓ | |
 | 本轮任务（用户消息 / brief / issues） | ✓ | ✓ | ✓ |
 
-Alex 的“文件全文”：总量在约 40k tokens 以内时放全部文件；超过时只放 `targetFiles`、`index.html` 和它们引用的文件。token 用 `ceil(字符数 / 3)` 粗略估算。
+补充规则：
+
+- Alex 的“本轮任务”同时包含 Mike 的 brief 和用户原话，避免 brief 丢失细节。
+- “最近 3 轮”按 run 分组，不包含当前这一轮，也不包含没有任何 agent 结果的 run（失败或被停止的尝试不占名额）。Mike 直接回答的那一轮标注为“没有改动代码”。用户原话按字符（码点）截断。
+- Mike 的上下文里写明项目是否已有版本及当前版本号。
+
+Alex 的“文件全文”：总量在约 40k tokens 以内时放全部文件；超过时按 `targetFiles` → `index.html` → 它们引用的文件的顺序放，放满预算为止，其余文件只在清单里列出路径和大小。token 用 `ceil(字符数 / 3)` 粗略估算。
 
 ### §5.5 Prompt 初稿
 
@@ -311,7 +334,7 @@ reply 使用用户的语言，用一两句话说明你的安排；intent=questio
 ```
 POST   /api/projects                            {prompt} → {id}
 GET    /api/projects                            我的项目
-GET    /api/projects/:id                        项目 + 消息 + 当前版本文件（仅所有者）
+GET    /api/projects/:id                        项目 + 消息 + 当前版本文件 + activeRun（仅所有者）
 POST   /api/projects/:id/runs                   发起 run，返回 SSE 流（§6.2）
 GET    /api/projects/:id/versions               版本列表（不含文件内容）
 GET    /api/projects/:id/versions/:vid          某个版本的文件
@@ -331,7 +354,9 @@ type RunRequest = {
 };
 ```
 
-runs 路由的配置：`runtime = 'nodejs'`、`maxDuration = 300`，内部软超时为 280 秒。
+runs 路由的配置：`maxDuration = 300`，内部软超时为 280 秒。运行时是 Node.js：已安装的 Next.js 开启 cacheComponents 后不允许导出 `runtime`，Node.js 本来就是默认值。
+
+`GET /api/projects/:id` 里的 `activeRun` 是仍在运行的 run（`{ id, startedAt }` 或 null），客户端据此判断是否要等待（见 §6.3）。`POST /api/projects` 用 prompt 的前 20 个字作为临时标题，Mike 定名后覆盖。
 
 ### §6.2 SSE 事件
 
@@ -352,7 +377,7 @@ type ActivityStep = {
 
 type RunEvent =
   | { type: 'run.started'; runId: string }
-  | { type: 'message.created'; message: MessageDTO }       // 用户消息落库后回显
+  | { type: 'message.created'; message: MessageDTO }       // agent 回合之外落库的消息：用户消息、系统消息（错误、已停止、版本卡片）
   | { type: 'agent.started'; agent: 'mike' | 'alex'; messageId: string }
   | { type: 'agent.delta'; messageId: string; text: string } // 说明文字，不含代码
   | { type: 'agent.step'; messageId: string; step: ActivityStep } // 新增，或按 id 覆盖
@@ -367,7 +392,7 @@ type RunEvent =
   | { type: 'run.cancelled'; runId: string };
 ```
 
-DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`code` 的取值：`rate_limited`、`budget_exceeded`、`busy`、`llm_error`、`timeout`、`validation_error`、`not_found`、`internal`。
+DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`messages.data` 用 `type` 字段区分形状：`plan`（计划卡片）、`code`（Alex 的结果：摘要、版本、遗留问题）、`version`（版本卡片）、`error`（错误码、是否可重试、原请求）、`notice`（系统提示）。`code` 的取值：`rate_limited`、`budget_exceeded`、`busy`、`llm_error`、`timeout`、`validation_error`、`not_found`、`internal`。
 
 ### §6.3 生命周期
 
@@ -385,8 +410,12 @@ DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`code
 其他规则：
 
 - **取消**：客户端 abort 请求 → 服务端中止 LLM 调用 → run 标记为 cancelled。已完成的消息保留，Alex 没写完的输出丢弃。
-- **LLM 瞬时错误**：在第一个 token 到达前自动重试 1 次。
-- **所有失败**都要告诉用户原因，并提供“重试”。
+  - 服务端的中止信号由三处触发：`request.signal`、响应流被取消、280 秒软超时。
+  - 在 Vercel 上，只有在 `vercel.json` 里给 runs 路由设置 `supportsCancellation: true`，客户端断开才会传到 `request.signal`；断开后函数随时可能被回收，所以整个 run 的 promise 交给 `after()`，保证终态能写进数据库。
+  - 客户端停止或连接中断后，服务端还需要一点时间收尾。客户端进入“等待”状态，轮询 `GET /api/projects/:id`，等 `activeRun` 为空后用服务端数据替换本地状态。页面加载时发现 `activeRun` 不为空也这样处理。
+- **落库的系统消息**：失败时一条 `role=system, kind=error`（`data` 里有错误码、是否可重试和原请求，刷新后仍能重试）；取消时一条 `role=system, kind=text`，内容是“已停止”；产出版本时一条 `kind=version` 的版本卡片消息。
+- **LLM 瞬时错误**：在第一个 token 到达前自动重试 1 次（AI SDK 的 `maxRetries: 1`）。
+- **所有失败**都要告诉用户原因，并提供“重试”（用同一个请求体重发）。请求在创建 run 之前就被拒绝时（校验失败、409 等），错误卡片只显示在当前页面，不落库。
 
 ---
 
@@ -604,7 +633,7 @@ type Issue = {
 
 - Mike 返回固定的 decision。
 - Alex 以小块加 20–50ms 延迟流式输出一个固定的记账本应用（3–4 个文件）。
-- 用户消息中的关键字可以触发特定场景：
+- 用户消息中的关键字可以触发特定场景。只看本轮的用户消息（通过 LLM 接口的 `userMessage` 字段传入，不扫描 prompt），历史消息里的关键字不会再次触发：
   - `[mock:syntax-error]`：第一次输出带语法错误
   - `[mock:runtime-error]`：版本运行时报错
   - `[mock:question]`：Mike 判定为提问

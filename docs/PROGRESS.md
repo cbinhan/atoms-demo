@@ -9,7 +9,7 @@
 | 0 | 准备（手动） | ⬜ | |
 | 1 | 工程骨架与首次上线 | ✅ | 2026-12-04 |
 | 2 | 预览运行时 | ✅ | 2026-12-04 |
-| 3 | 智能体生成主流程 | ⬜ | |
+| 3 | 智能体生成主流程 | 🟡 本地完成，待线上验证 | 2026-12-04 |
 | 4 | 对话迭代、版本管理、运行错误修复 | ⬜ | |
 | 5 | 一键发布为公开应用 | ⬜ | |
 | 6 | 上线加固 | ⬜ | |
@@ -96,6 +96,63 @@
   - `https://atoms-demo-alpha.vercel.app/vendor/{tailwind,lucide,chart}.js` 都返回 200，`Content-Type: application/javascript`。
   - `/dev/runtime-lab` 和 `/dev` 返回 404。
   - 首页 200；`/api/health` 返回 `{"ok":true,"db":"ok",…}`。
+
+### Step 3 — 智能体生成主流程（2026-12-04）
+
+- 完成：
+  - **LLM 层** `src/lib/llm/`：`types.ts`（真实与 mock 共用的 `Llm` 接口）、`provider.ts`（OpenRouter + AI SDK 7，`maxRetries: 1`，错误统一包成 `LlmError`，日志里的 key 会被打码）、`models.ts`、`structured.ts`（原生结构化输出，失败后退化为“只输出 JSON → zod 校验 → 带错误重试一次”）、`mock.ts` + `mock-app.ts`（固定的记账本应用，三个关键字）。
+  - **SSE** `src/lib/sse/`：事件与 DTO 类型、带 15 秒心跳的服务端流、增量解析的客户端。
+  - **数据层**：`repo.ts`（`Repo` 接口 + Drizzle 实现）；jsonb 列补上类型；迁移 `0001`（部分唯一索引，保证一个项目只有一个 running 的 run）。
+  - **Agent**：`schemas.ts`、`plan.ts`（mergePlan）、`prompts/`、`mike.ts`、`alex.ts`、`turn.ts`、`orchestrator.ts`（`executeRun`），`context/builder.ts`。
+  - **API**：`POST/GET /api/projects`、`GET /api/projects/:id`、`POST /api/projects/:id/runs`；`vercel.json` 给 runs 路由开启请求取消。
+  - **前端**：首页（输入框、5 个示例、我的项目）；工作区（可调宽度的两栏、计划卡片、Alex 的步骤与耗时/tokens、版本卡片、错误卡片与重试、停止、预览与代码 Tab、只读 CodeMirror 跟随正在写的文件）；`stores/workspace-store.ts`、`hooks/use-run.ts`。
+  - 新增依赖（都是 SPEC §2.1 指定的）：`ai`、`@openrouter/ai-sdk-provider`、`zustand`、`@uiw/react-codemirror` 和四个 `@codemirror/lang-*`、`react-markdown`。
+- 本步范围内的临时处理（Step 4 接上）：
+  - 项目已有版本时，Mike 判定为 edit 的消息只显示他的回复和一句“修改已有应用的能力将在下一步开放”，不调用 Alex。
+  - `trigger='fix'` 的 run 会以 `validation_error` 失败。
+  - 版本卡片只显示版本号和摘要，没有“查看 / 恢复”。
+- 与 SPEC 的差异及原因（都已同步进 SPEC §1.1、§2.2、§3、§5.2–§5.4、§6.1–§6.3、§11）：
+  - **你确认过的**：`runs` 表加部分唯一索引；创建 run 前先清理同项目超过 6 分钟的僵尸；唯一约束冲突返回 409 `busy`。
+  - **AI SDK 是 v7**，写法和旧版不同：`instructions`（原 `system`）、`result.stream`（原 `fullStream`）、结构化输出用 `generateText` + `Output.object`。`@openrouter/ai-sdk-provider@3` 与它兼容，没有用到 `@ai-sdk/openai-compatible`。
+  - `ai` 锁在 `7.0.188` 而不是当天最新的 `7.1.0`：后者发布不到一天，过不了 pnpm 的 minimumReleaseAge 检查。pnpm 当时自动往 `pnpm-workspace.yaml` 里加了三条豁免，我撤掉了，改用旧一点的版本。以后升级时注意不要让它再加豁免。
+  - runs 路由没有导出 `runtime = 'nodejs'`（Next 16.5 开启 cacheComponents 后不允许，Node.js 是默认值）。
+  - 修复后仍超出文件数量或大小限制时 run 失败，而不是照常创建版本；Alex 一个文件都没写时直接失败，不进修复轮；修复轮出错或超时则保留第一轮结果；剩余时间不足 90 秒时跳过修复轮。
+  - 失败、取消、产出版本时各落库一条系统消息（错误卡片带原请求，刷新后还能重试；“已停止”；版本卡片）。
+  - `GET /api/projects/:id` 多返回 `activeRun`。停止、断线或刷新后，客户端先等服务端把 run 收尾，再用服务端数据替换本地状态，这样马上重发不会撞上 409。
+  - `mergePlan` 的第三个参数是合并后的文件路径列表；需求超过 40 条时保留最新的。
+  - Alex 的本轮任务同时带 Mike 的 brief 和用户原话；mock 的关键字只看本轮用户消息。
+  - 消息的 `created_at` 和 id 都由应用侧生成。
+  - 首页点示例是把它填进输入框，而不是直接创建项目（避免误点就消耗一次生成）。
+  - 工作区页面调用了 `await connection()`：页面内容因人而异，必须按实际请求渲染，不能被预取缓存。
+- 顺带修掉的两个问题（都是在浏览器里实测发现的）：
+  - **预览数据过期**（Step 2 的 `use-preview-bridge.ts`）：Next 会把离开的页面留在后台，再回来时浏览器会用拼装时的旧数据重新加载 iframe，而那时没有人在监听。结果是回到工作区后应用显示旧数据，下一次写入还会被丢弃。现在页面重新显示时会用最新数据重建 iframe。
+  - **向右拖动分隔条没反应**：预览 iframe 是独立文档，鼠标移到它上面后主页面收不到移动事件。现在分隔条被悬停或拖动时，iframe 不响应鼠标。
+- 已知问题 / 待办：
+  - **线上的取消还没验证**。`vercel.json` 里 `functions` 的键写成了 `src/app/api/projects/*/runs/route.ts`，Vercel 文档没有说明 App Router 加 `src/` 目录、带 `[id]` 的路径该怎么写。写错的表现是构建失败，或者线上点停止后仍然产出版本。push 后需要验证一次。
+  - 被中途停止的 Alex 调用不计 tokens：流没有走到结束，拿不到用量（OpenRouter 仍会按已输出的部分计费）。Step 6 做预算时要考虑。
+  - 用户停止时如果恰好已经开始提交版本，这个版本会保留（提交不可中断）。客户端等服务端收尾后会显示它。
+  - 开发模式下 Alex 的 mock 输出约 12 秒，是为了方便手动点停止。
+  - `error.tsx` / `not-found.tsx`、限流、小屏布局按计划留给 Step 6；工作区加载失败时目前显示一段文字和刷新提示。
+- 验证结果：
+  - `pnpm typecheck && pnpm lint && pnpm test` 全部通过（22 个测试文件，459 个用例），`pnpm build` 成功。
+  - mock 模式，Claude 用本机 headless Chrome 实测（`MOCK_LLM=1`，dev 库）：
+    - 首页输入需求 → 进入工作区 → 出现计划卡片 → 代码 Tab 里 4 个文件逐个出现并自动跟随 → v1 → 预览里的记账本添加一笔账目成功；
+    - 刷新后消息、v1、应用里新加的账目都在，没有重新触发生成；首页“我的项目”列出该项目；
+    - 生成途中点停止：先显示“正在停止…”，随后显示“已停止”，没有版本，刷新后仍是如此；再次发送可以正常生成；
+    - `[mock:syntax-error]`：步骤里出现“自检发现 1 个问题 → 修复 → 再次自检通过”，最终应用可用；
+    - `[mock:question]`（已有版本后）：只有 Mike 的回答，版本号不变；
+    - 同时发起两个 run：一个 200，一个 409 `busy`；另一个浏览器访问项目地址：显示“这个项目不存在，或仅创建者可见”，接口返回 404；
+    - 生成途中回到首页再回来：生成继续进行并正常结束；左右拖动分隔条都能调整宽度；浏览器控制台没有报错。
+  - 真实模型，Claude 实测（`MOCK_LLM=0`，只用命令行覆盖变量，没有读取或修改 `.env.local`；共 3 次调用）：
+    - “做一个番茄钟，可以设置专注时长，并统计今天完成的番茄数”：Mike（`anthropic/claude-haiku-5.5`）5.2 秒给出计划，原生结构化输出可用；Alex（`anthropic/claude-sonnet-5.5`）49.9 秒写出 3 个文件，自检通过，全程约 58 秒；内容是逐步到达的。tokens：Mike 1,475 入 / 580 出，Alex 1,751 入 / 8,986 出。
+    - 生成的番茄钟实测可用：选预设时长、设为 1 分钟并开始、倒计时走完后“今日完成番茄数”变为 1 并有完成提示，刷新页面后计数仍是 1。
+    - 追问“番茄数的数据存在哪里？”：Mike 3.6 秒直接回答，没有新版本。
+    - 新项目生成途中点停止：显示“已停止”，没有版本，服务端日志里该 run 为 `cancelled`。
+- 需要你做的（做完后把总览里的状态改成 ✅）：
+  1. 对生产库执行迁移 0001，建议在 push 之前：`DATABASE_URL="<production 分支连接串>" pnpm db:migrate`。
+  2. `git push`，等 Vercel 部署完成。构建如果因为 `vercel.json` 报错，把报错发给我。
+  3. 线上用真实模型生成一次番茄钟，确认应用可用、刷新后都在。
+  4. 线上再生成一次，在 Alex 写文件时点停止，确认显示“已停止”，等十几秒后刷新，确认没有出现 v1。如果出现了，说明取消配置没有生效，告诉我。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）

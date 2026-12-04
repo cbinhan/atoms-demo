@@ -51,13 +51,14 @@ DATABASE_URL="<production 分支连接串>" pnpm db:migrate
 - 命令行里传入的 `DATABASE_URL` 优先于 `.env.local`，所以这条命令一定会作用到生产库。
 - 不带前缀直接执行 `pnpm db:migrate`，作用的是 `.env.local` 里的 dev 分支。
 - 以后每次新增迁移文件（`drizzle/` 目录），都要在 push 前后对生产库再执行一次。
+- 已有的迁移：`0000`（四张表）、`0001`（Step 3：`runs` 表的部分唯一索引，保证一个项目同时只有一个 running 的 run）。`0001` 建议在 push Step 3 的代码之前执行；没执行时功能照常，只是并发保护不生效。
 - 如果 pooled 连接串迁移报错，改用 Neon **Connect** 中关闭 Connection pooling 后得到的直连串。
 
 ## 4. 验证线上地址
 
 在国内需要先开启代理，然后打开：
 
-- `https://<项目名>.vercel.app/`：显示 “Atoms Demo · 建设中”。
+- `https://<项目名>.vercel.app/`：显示首页（输入框、示例需求、我的项目）。
 - `https://<项目名>.vercel.app/api/health`：返回 `{"ok":true,"db":"ok","time":"…"}`。
 - 浏览器 DevTools → Application → Cookies：能看到 `atoms_aid`，带有 `HttpOnly`、`Secure`、`SameSite=Lax`。
 
@@ -77,6 +78,8 @@ DATABASE_URL="<production 分支连接串>" pnpm db:migrate
 | `/api/health` 返回 503 `{"ok":false,"db":"error"}` | 到 Vercel → **Logs** 查看 `[health]` 日志：`Invalid environment variables: …` 表示列出的变量缺失或格式不对，检查第 2 节；`NeonDbError` 等错误表示连接串不对或 Neon 计算实例异常。改完后 Redeploy |
 | 安装依赖失败，提示 pnpm 版本或 lockfile 不兼容 | 项目在 `package.json` 中声明了 `packageManager: pnpm@12.26.0`。在环境变量里加上 `ENABLE_EXPERIMENTAL_COREPACK=1`（作用范围选全部）后 Redeploy |
 | 构建时报 Node 版本过低 | Settings → General → Node.js Version 改为 22 或更高 |
+| 构建报错，提到 `vercel.json` 的 `functions` 没有匹配到函数 | `vercel.json` 里给 runs 路由开启了请求取消（`supportsCancellation`），键是源文件路径的 glob。按报错调整这个键，或者先删掉这一项恢复部署（删掉后线上点“停止”不会中止服务端的生成） |
+| 线上点“停止”后，过一会儿仍然出现了新版本 | 请求取消没有生效：检查 `vercel.json` 是否随代码一起部署、键是否匹配 `src/app/api/projects/[id]/runs/route.ts` |
 | 国内打不开 | 已知限制：`*.vercel.app` 在国内可能被拦截或限速，开启代理后再访问。开了代理仍然打不开，再按上面几行排查 |
 
 ---
