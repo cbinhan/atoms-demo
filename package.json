@@ -13,10 +13,12 @@
     "typecheck": "next typegen && tsc --noEmit",
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "vendor": "node scripts/copy-vendor.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",
+    "acorn": "^8.19.0",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "drizzle-orm": "^0.45.4",
@@ -34,13 +36,16 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@tailwindcss/browser": "4.3.5",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^22.20.7",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "chart.js": "4.6.2",
     "drizzle-kit": "^0.31.11",
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
+    "lucide": "1.87.0",
     "tailwindcss": "4.3.3",
     "typescript": "^5",
     "vitest": "^5.1.2"
