@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { executeRun, STOPPED_TEXT, type RunOutcome } from "@/lib/agents/orchestrator";
 import type { RunRequest } from "@/lib/agents/schemas";
@@ -19,13 +19,17 @@ const GOOD_APP = 'document.getElementById("out").textContent = "hi";';
 const BAD_APP = 'document.getElementById("out".textContent = ;';
 const GOOD_FILES = { "index.html": GOOD_INDEX, "js/app.js": GOOD_APP };
 
-type Harness = {
+type Launched = {
   repo: FakeRepo;
   project: ProjectDTO;
   events: RunEvent[];
-  outcome: RunOutcome;
   logs: string[];
+  controller: AbortController;
+  /** Settles when the run is over. */
+  done: Promise<RunOutcome>;
 };
+
+type Harness = Omit<Launched, "done"> & { outcome: RunOutcome };
 
 type Options = {
   llm: Llm;
@@ -40,7 +44,8 @@ type Options = {
   runId?: string;
 };
 
-async function run(options: Options): Promise<Harness> {
+/** Starts a run and returns at once, so a test can act while it is going on. */
+async function launch(options: Options): Promise<Launched> {
   const repo = options.repo ?? new FakeRepo();
   const project = options.project ?? repo.seedProject();
   const controller = options.controller ?? new AbortController();
@@ -84,7 +89,7 @@ async function run(options: Options): Promise<Harness> {
   const events: RunEvent[] = [];
   const logs: string[] = [];
   const startedAt = time;
-  const outcome = await executeRun(
+  const done = executeRun(
     { runId, project, request, userMessage: started.userMessage },
     {
       llm: options.llm,
@@ -100,8 +105,44 @@ async function run(options: Options): Promise<Harness> {
       log: (line) => logs.push(line),
     },
   );
-  return { repo, project, events, outcome, logs };
+  return { repo, project, events, logs, controller, done };
 }
+
+async function run(options: Options): Promise<Harness> {
+  const { done, ...launched } = await launch(options);
+  return { ...launched, outcome: await done };
+}
+
+/** Lets pending promise callbacks run, without letting any timer fire. */
+async function settleMicrotasks(): Promise<void> {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+/** How many files Alex has begun to write, over all rounds. */
+const filesBegun = (events: RunEvent[]) =>
+  events.filter(
+    (e) => e.type === "agent.step" && e.step.kind === "write_file" && e.step.status === "running",
+  ).length;
+
+/** A promise a test resolves by hand. */
+function gate(): { promise: Promise<void>; open: () => void } {
+  let open = () => {};
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+const nextRun = (repo: FakeRepo, runId: string) =>
+  repo.startRun({
+    runId,
+    projectId: "project-1",
+    ownerId: "owner-1",
+    ipHash: "hash",
+    trigger: "message",
+    userMessage: null,
+    now: new Date(Date.parse("2026-06-01T08:00:30.000Z")),
+  });
 
 const types = (events: RunEvent[]) => events.map((event) => event.type);
 const indexOf = (events: RunEvent[], match: (event: RunEvent) => boolean) => events.findIndex(match);
@@ -735,6 +776,160 @@ describe("executeRun: stopping", () => {
     const harness = await run({ llm, controller });
     await expectStopped(harness, ["text"]);
     expect(llm.calls).toHaveLength(0);
+  });
+});
+
+describe("executeRun: a stop frees the project at once", () => {
+  const stopNotices = async (repo: FakeRepo) =>
+    (await repo.listMessages("project-1")).filter((m) => m.data?.type === "notice");
+
+  it("marks the run cancelled when the signal fires, before the model call has returned", async () => {
+    const hold = gate();
+    const llm = scriptedLlm({ alex: [{ text: alexReply(GOOD_FILES), hold: hold.promise }] });
+    let finished = false;
+    const { repo, events, controller, done } = await launch({ llm });
+    void done.then(() => (finished = true));
+
+    // Alex has started writing and his call is now stuck.
+    await vi.waitFor(() => expect(filesBegun(events)).toBe(1));
+    expect(repo.runs.get(RUN_ID)?.status).toBe("running");
+    expect((await nextRun(repo, "run-early")).ok).toBe(false);
+
+    controller.abort();
+    await settleMicrotasks();
+
+    // The model call has not noticed anything yet, and the run is not over...
+    expect(finished).toBe(false);
+    // ...but the project is already free: no 409 for the next message.
+    expect(repo.runs.get(RUN_ID)).toMatchObject({ status: "cancelled", versionId: null });
+    expect(await stopNotices(repo)).toHaveLength(1);
+    expect((await nextRun(repo, "run-2")).ok).toBe(true);
+
+    hold.open();
+    const outcome = await done;
+    expect(outcome.status).toBe("cancelled");
+    expect(types(events).slice(-2)).toEqual(["message.created", "run.cancelled"]);
+    // Winding down afterwards stores nothing a second time.
+    expect(await stopNotices(repo)).toHaveLength(1);
+    expect(repo.calls.filter((call) => call === "finishRun")).toHaveLength(1);
+    expect(repo.versions.size).toBe(0);
+    // The run that started in the meantime is untouched.
+    expect(repo.runs.get("run-2")?.status).toBe("running");
+  });
+
+  it("does the same while Mike's call is stuck", async () => {
+    const hold = gate();
+    const llm = scriptedLlm({ mikeHold: hold.promise });
+    const { repo, events, controller, done } = await launch({ llm });
+    await vi.waitFor(() => expect(events.some((e) => e.type === "agent.step")).toBe(true));
+
+    controller.abort();
+    await settleMicrotasks();
+    expect(repo.runs.get(RUN_ID)?.status).toBe("cancelled");
+    expect((await nextRun(repo, "run-2")).ok).toBe(true);
+
+    hold.open();
+    expect((await done).status).toBe("cancelled");
+    expect((await repo.listMessages("project-1")).map((m) => m.kind)).toEqual(["text", "text"]);
+    expect(completed(events, "mike")).toBeUndefined();
+  });
+
+  it("stores the tokens of the model calls that had returned by then", async () => {
+    const hold = gate();
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": GOOD_INDEX, "js/app.js": BAD_APP }) },
+        { text: alexReply({ "js/app.js": GOOD_APP }), hold: hold.promise },
+      ],
+    });
+    const { repo, events, controller, done } = await launch({ llm });
+    // Two files in the first round, and the repair has begun its one.
+    await vi.waitFor(() => expect(filesBegun(events)).toBe(3));
+    expect(events.some((e) => e.type === "agent.step" && e.step.kind === "fix")).toBe(true);
+
+    controller.abort();
+    await settleMicrotasks();
+    // Mike's call and Alex's first round are known; the stuck repair is not.
+    expect(repo.runs.get(RUN_ID)).toMatchObject({
+      status: "cancelled",
+      tokensIn: MIKE_USAGE.tokensIn + ALEX_USAGE.tokensIn,
+      tokensOut: MIKE_USAGE.tokensOut + ALEX_USAGE.tokensOut,
+    });
+    hold.open();
+    await done;
+  });
+
+  it("a stop after Mike has answered, but before that is stored as the outcome, still cancels", async () => {
+    const repo = new FakeRepo();
+    const seeded = repo.seedProject();
+    repo.seedVersion(seeded.id, GOOD_FILES);
+    const project = (await repo.getProjectForOwner(seeded.id, "owner-1")) as ProjectDTO;
+    const llm = scriptedLlm({ mike: { intent: "question", reply: "存在本地。" } });
+
+    const { outcome, events } = await run({
+      llm,
+      repo,
+      project,
+      message: "数据存在哪里？",
+      onEvent: (event, controller) => {
+        if (event.type === "agent.completed") controller.abort();
+      },
+    });
+    expect(outcome.status).toBe("cancelled");
+    expect(repo.runs.get(RUN_ID)?.status).toBe("cancelled");
+    // The answer was complete, so it stays; the note comes after it.
+    expect((await repo.listMessages(project.id)).map((m) => [m.role, m.content])).toEqual([
+      ["user", "数据存在哪里？"],
+      ["agent", "存在本地。"],
+      ["system", STOPPED_TEXT],
+    ]);
+    expect(events.at(-1)?.type).toBe("run.cancelled");
+  });
+
+  it("a stop during the commit stores no stop notice and cancels nothing", async () => {
+    const controller = new AbortController();
+    class StopDuringCommit extends FakeRepo {
+      override async commitVersion(input: Parameters<FakeRepo["commitVersion"]>[0]) {
+        controller.abort();
+        return super.commitVersion(input);
+      }
+    }
+    const repo = new StopDuringCommit();
+    const { outcome } = await run({ llm: instantMock(), repo, controller });
+    expect(outcome.status).toBe("succeeded");
+    expect(repo.runs.get(RUN_ID)?.status).toBe("succeeded");
+    expect(await stopNotices(repo)).toHaveLength(0);
+    expect(repo.calls).not.toContain("finishRun");
+  });
+
+  it("the soft timeout is not a stop: nothing is marked cancelled", async () => {
+    const hold = gate();
+    const llm = scriptedLlm({ alex: [{ text: alexReply(GOOD_FILES), hold: hold.promise }] });
+    const { repo, events, controller, done } = await launch({ llm });
+    await vi.waitFor(() => expect(filesBegun(events)).toBe(1));
+
+    controller.abort(timeoutReason());
+    await settleMicrotasks();
+    expect(repo.runs.get(RUN_ID)?.status).toBe("running");
+
+    hold.open();
+    expect(await done).toMatchObject({ status: "failed", error: { code: "timeout" } });
+    expect(repo.runs.get(RUN_ID)?.status).toBe("failed");
+    expect(await stopNotices(repo)).toHaveLength(0);
+  });
+
+  it("still ends with run.cancelled when the cancelled status cannot be stored", async () => {
+    const repo = new FakeRepo();
+    repo.failOn("finishRun");
+    const { outcome, events } = await run({
+      llm: instantMock(),
+      repo,
+      onEvent: (event, controller) => {
+        if (event.type === "file.delta") controller.abort();
+      },
+    });
+    expect(outcome.status).toBe("cancelled");
+    expect(events.at(-1)).toEqual({ type: "run.cancelled", runId: RUN_ID });
   });
 });
 

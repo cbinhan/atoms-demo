@@ -12,6 +12,9 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Lets tests force a garbage collection: some bugs only show once an
+    // object that nothing holds on to has really been collected.
+    execArgv: ["--expose-gc"],
     include: ["tests/unit/**/*.test.ts", "src/**/*.test.ts"],
   },
 });

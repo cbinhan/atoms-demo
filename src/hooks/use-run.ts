@@ -19,7 +19,11 @@ import type { WorkspaceStore } from "@/stores/workspace-store";
 
 /** Events are applied in batches, so a fast stream does not re-render per token. */
 const FLUSH_INTERVAL_MS = 50;
-const SETTLE_FIRST_DELAY_MS = 400;
+/**
+ * First check after a stop. The server marks the run cancelled as soon as it
+ * sees the disconnect, so the composer is usually free again on this check.
+ */
+const SETTLE_FIRST_DELAY_MS = 200;
 const SETTLE_MAX_DELAY_MS = 3000;
 /** A run that is still running after this long counts as dead on the server. */
 const SETTLE_GIVE_UP_MS = 7 * 60 * 1000;

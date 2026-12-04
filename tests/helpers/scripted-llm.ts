@@ -21,11 +21,18 @@ export type ScriptedReply = {
   /** Thrown after the text has been streamed, instead of finishing. */
   fail?: unknown;
   chunkSize?: number;
+  /**
+   * Awaited after the first chunk without looking at the abort signal: a
+   * model call that is slow to notice that it was cancelled.
+   */
+  hold?: Promise<void>;
 };
 
 export type Script = {
   /** Mike's output, merged over a plain `create` decision; or an error to throw. */
   mike?: Partial<MikeOutput> | Error;
+  /** Awaited before Mike answers, without looking at the abort signal. */
+  mikeHold?: Promise<void>;
   /** One entry per Alex call, in order. */
   alex?: ScriptedReply[];
 };
@@ -59,6 +66,10 @@ export function scriptedLlm(script: Script = {}): ScriptedLlm {
     async generateObject<T>(call: LlmObjectCall<T>): Promise<LlmObjectResult<T>> {
       calls.push(call);
       call.signal.throwIfAborted();
+      if (script.mikeHold) {
+        await script.mikeHold;
+        call.signal.throwIfAborted();
+      }
       if (script.mike instanceof Error) throw script.mike;
       return {
         object: call.schema.parse({ ...DEFAULT_MIKE, ...script.mike }),
@@ -78,6 +89,7 @@ export function scriptedLlm(script: Script = {}): ScriptedLlm {
         // Yield to the event loop, as a real stream would between chunks.
         await Promise.resolve();
         yield { type: "text", text: reply.text.slice(offset, offset + size) };
+        if (offset === 0 && reply.hold) await reply.hold;
       }
       call.signal.throwIfAborted();
       if (reply.fail !== undefined) throw reply.fail;

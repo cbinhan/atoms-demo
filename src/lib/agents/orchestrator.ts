@@ -22,6 +22,7 @@ import { addUsage, LlmError, ZERO_USAGE, type Llm, type LlmUsage } from "@/lib/l
 import type { FileMap } from "@/lib/protocol/apply-changes";
 import type { Issue } from "@/lib/runtime/bridge-messages";
 import type {
+  AgentName,
   MessageDTO,
   ProjectDTO,
   RunErrorCode,
@@ -94,9 +95,13 @@ class RunState {
   readonly newId: () => string;
   readonly now: () => number;
   readonly startedAt: number;
-  usage: LlmUsage = ZERO_USAGE;
-  readonly models = new Set<string>();
+  /**
+   * Set once the outcome is being stored as a success. From then on a stop
+   * no longer cancels the run: it is either committed in full or not at all.
+   */
+  committing = false;
 
+  private readonly turns: AgentTurn[] = [];
   private lastTimestamp: number;
   private stepCount = 0;
 
@@ -125,9 +130,33 @@ class RunState {
     return new Date(this.lastTimestamp);
   }
 
-  count(turn: AgentTurn): void {
-    this.usage = addUsage(this.usage, turn.usage);
-    if (turn.model) this.models.add(turn.model);
+  /** Starts an agent's message. Its tokens count towards the run from now on. */
+  newTurn(agent: AgentName): AgentTurn {
+    const turn = new AgentTurn(agent, this.turnIo);
+    this.turns.push(turn);
+    return turn;
+  }
+
+  /** Tokens of every model call that has returned so far, in any turn. */
+  get usage(): LlmUsage {
+    return this.turns.reduce((sum, turn) => addUsage(sum, turn.usage), ZERO_USAGE);
+  }
+
+  get models(): string[] {
+    const models = new Set<string>();
+    for (const turn of this.turns) if (turn.model) models.add(turn.model);
+    return [...models];
+  }
+
+  /**
+   * The point of no return before storing a successful outcome. Throws if
+   * the user has stopped the run; afterwards a stop is ignored. The soft
+   * timeout does not prevent a commit: the work is done and only needs saving.
+   */
+  beginCommit(): void {
+    const { signal } = this.deps;
+    if (signal.aborted && !isTimeout(signal)) signal.throwIfAborted();
+    this.committing = true;
   }
 
   totals() {
@@ -196,7 +225,7 @@ type MikeResult = { decision: MikeDecision; project: ProjectDTO };
 async function runMike(state: RunState, loaded: Loaded, userMessage: string): Promise<MikeResult> {
   const { llm, repo, emit, signal } = state.deps;
   let { project } = state.input;
-  const turn = new AgentTurn("mike", state.turnIo);
+  const turn = state.newTurn("mike");
 
   const planning = turn.step("plan", "理解需求，制定计划");
   const context = buildMikeContext({
@@ -207,26 +236,21 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
     userMessage,
   });
 
-  let decision: MikeDecision;
-  try {
-    const result = await llm.generateObject({
-      agent: "mike",
-      purpose: "plan",
-      system: context.system,
-      prompt: context.prompt,
-      userMessage,
-      signal,
-      schema: mikeOutputSchema,
-      lenientSchema: mikeOutputLenientSchema,
-    });
-    turn.addUsage(result.usage, result.model);
-    decision = settleIntent(normalizeDecision(result.object), {
-      hasVersion: loaded.versionNumber !== null,
-      userMessage,
-    });
-  } finally {
-    state.count(turn);
-  }
+  const result = await llm.generateObject({
+    agent: "mike",
+    purpose: "plan",
+    system: context.system,
+    prompt: context.prompt,
+    userMessage,
+    signal,
+    schema: mikeOutputSchema,
+    lenientSchema: mikeOutputLenientSchema,
+  });
+  turn.addUsage(result.usage, result.model);
+  const decision = settleIntent(normalizeDecision(result.object), {
+    hasVersion: loaded.versionNumber !== null,
+    userMessage,
+  });
   signal.throwIfAborted();
   turn.finish(planning, "done");
   turn.say(decision.reply);
@@ -249,6 +273,8 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
         updatedAt: project.updatedAt,
       },
     });
+    // A message created after a stop would be dated after the "stopped" note.
+    signal.throwIfAborted();
     message = state.agentMessage(turn, {
       kind: "plan",
       content: turn.content,
@@ -290,19 +316,10 @@ function describeCount(errors: readonly Issue[]): string {
 async function runAlex(state: RunState, input: AlexInput): Promise<string> {
   const { llm, repo, emit, signal, deadline } = state.deps;
   const { project, loaded, decision, userMessage } = input;
-  const turn = new AgentTurn("alex", state.turnIo);
+  const turn = state.newTurn("alex");
   const roundDeps = { llm, turn, emit, signal };
 
-  // The turn's tokens are added to the run exactly once, whether it ends in
-  // a commit or in a failure.
-  let counted = false;
-  const countTurn = () => {
-    if (counted) return;
-    counted = true;
-    state.count(turn);
-  };
-
-  try {
+  {
     // Round 1: write.
     const first = await runAlexRound(
       {
@@ -383,12 +400,9 @@ async function runAlex(state: RunState, input: AlexInput): Promise<string> {
       const reason = result.errors.find((issue) => issue.kind === "contract")?.message ?? "";
       throw new RunError("llm_error", `生成的文件超出了运行时限制，无法保存：${reason}`, true);
     }
-    // Stopping is honoured up to here. The timeout is not: the work is done
-    // and only needs saving.
-    if (signal.aborted && !isTimeout(signal)) signal.throwIfAborted();
-
-    // Commit: from here on the run finishes whatever happens to the signal.
-    countTurn();
+    // Stopping is honoured up to here; from here on the run finishes whatever
+    // happens to the signal.
+    state.beginCommit();
     const summary = first.summary ?? DEFAULT_SUMMARY;
     const issues = result.errors;
     const versionId = state.newId();
@@ -434,10 +448,6 @@ async function runAlex(state: RunState, input: AlexInput): Promise<string> {
       },
     });
     return versionId;
-  } catch (error) {
-    // Tokens of a turn that did not reach the commit still count.
-    countTurn();
-    throw error;
   }
 }
 
@@ -463,6 +473,7 @@ async function runAgents(state: RunState): Promise<string | undefined> {
   const { decision, project } = await runMike(state, loaded, userMessage);
   if (decision.intent !== "create") {
     // A question, or an edit that Step 3 does not carry out: no version.
+    state.beginCommit();
     await repo.finishRun(state.input.runId, { status: "succeeded", ...state.totals() });
     return undefined;
   }
@@ -487,16 +498,89 @@ function describeUnexpected(error: unknown): string {
   return text.slice(0, 500).replace(/postgres(?:ql)?:\/\/\S+/gi, "postgres://[redacted]");
 }
 
+/** The result of storing a run's final status; storing never throws. */
+type StoredEnd = { ok: true; message: MessageDTO | null } | { ok: false; cause: unknown };
+
+/**
+ * Stores a final status other than success, together with the system message
+ * that explains it. The write starts before this function returns, and the
+ * returned promise never rejects.
+ */
+async function storeEnd(
+  state: RunState,
+  end: { status: "cancelled" } | { status: "failed"; info: RunErrorInfo },
+): Promise<StoredEnd> {
+  const message =
+    end.status === "cancelled"
+      ? state.systemMessage({
+          kind: "text",
+          content: STOPPED_TEXT,
+          data: { type: "notice", notice: "cancelled" },
+        })
+      : state.systemMessage({
+          kind: "error",
+          content: end.info.message,
+          data: {
+            type: "error",
+            code: end.info.code,
+            retryable: end.info.retryable,
+            request: state.input.request,
+          },
+        });
+  try {
+    const stored = await state.deps.repo.finishRun(state.input.runId, {
+      status: end.status,
+      error: end.status === "failed" ? `${end.info.code}: ${end.info.message}` : null,
+      message,
+      ...state.totals(),
+    });
+    return { ok: true, message: stored };
+  } catch (cause) {
+    return { ok: false, cause };
+  }
+}
+
 /**
  * Runs one run to its end and reports it through `deps.emit`. Never rejects:
  * every outcome, including a failure to record the outcome, ends with a
  * terminal event.
+ *
+ * The caller must keep the returned promise alive until it settles (the
+ * route hands it to `after()`): when the client disconnects, the platform
+ * may end the function, and only work that is being waited for is sure to
+ * finish.
  */
 export async function executeRun(input: RunInput, deps: RunDeps): Promise<RunOutcome> {
   const state = new RunState(input, deps);
-  const { emit, repo, signal } = deps;
+  const { emit, signal } = deps;
   const { runId } = input;
   let outcome: RunOutcome;
+
+  // Stopping. The run is marked cancelled the moment the signal fires, not
+  // once the agents have wound down: the project must be free for the next
+  // message right away, however long a model call takes to notice the abort.
+  // The write is part of this function's promise, so whoever waits for the
+  // run also waits for it.
+  let cancellation: Promise<StoredEnd> | null = null;
+  const cancelNow = () => (cancellation ??= storeEnd(state, { status: "cancelled" }));
+  const onAbort = () => {
+    // The timeout is a failure, not a stop. And once the outcome is being
+    // committed, the run completes instead.
+    if (isTimeout(signal) || state.committing) return;
+    void cancelNow();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
+
+  const report = (stored: StoredEnd) => {
+    if (stored.ok) {
+      if (stored.message) emit({ type: "message.created", message: stored.message });
+    } else {
+      // The run stays `running` until it counts as a zombie; the client still
+      // has to be told that it is over.
+      console.error(`[run] ${runId} could not be finalised: ${describeUnexpected(stored.cause)}`);
+    }
+  };
 
   emit({ type: "run.started", runId });
   if (input.userMessage) emit({ type: "message.created", message: input.userMessage });
@@ -506,51 +590,21 @@ export async function executeRun(input: RunInput, deps: RunDeps): Promise<RunOut
     outcome = { status: "succeeded", versionId, ...state.usage };
     emit({ type: "run.completed", runId, ...(versionId ? { versionId } : {}) });
   } catch (error) {
-    const cancelled = signal.aborted && !isTimeout(signal);
-    const info = cancelled ? undefined : toErrorInfo(error, signal);
-    if (info?.code === "internal") {
-      console.error(`[run] ${runId} failed unexpectedly: ${describeUnexpected(error)}`);
-    }
-
-    const message = cancelled
-      ? state.systemMessage({
-          kind: "text",
-          content: STOPPED_TEXT,
-          data: { type: "notice", notice: "cancelled" },
-        })
-      : state.systemMessage({
-          kind: "error",
-          content: info?.message ?? "",
-          data: {
-            type: "error",
-            code: info?.code ?? "internal",
-            retryable: info?.retryable ?? true,
-            request: input.request,
-          },
-        });
-
-    try {
-      const stored = await repo.finishRun(runId, {
-        status: cancelled ? "cancelled" : "failed",
-        error: info ? `${info.code}: ${info.message}` : null,
-        message,
-        ...state.totals(),
-      });
-      if (stored) emit({ type: "message.created", message: stored });
-    } catch (finishError) {
-      // The run stays `running` until it counts as a zombie; the client still
-      // has to be told that it is over.
-      console.error(`[run] ${runId} could not be finalised: ${describeUnexpected(finishError)}`);
-    }
-
-    if (cancelled) {
+    if (signal.aborted && !isTimeout(signal)) {
+      report(await cancelNow());
       outcome = { status: "cancelled", ...state.usage };
       emit({ type: "run.cancelled", runId });
     } else {
-      const failure = info ?? toErrorInfo(error, signal);
-      outcome = { status: "failed", error: failure, ...state.usage };
-      emit({ type: "run.failed", runId, error: failure });
+      const info = toErrorInfo(error, signal);
+      if (info.code === "internal") {
+        console.error(`[run] ${runId} failed unexpectedly: ${describeUnexpected(error)}`);
+      }
+      report(await storeEnd(state, { status: "failed", info }));
+      outcome = { status: "failed", error: info, ...state.usage };
+      emit({ type: "run.failed", runId, error: info });
     }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
 
   const log = deps.log ?? console.log;
@@ -565,7 +619,7 @@ export async function executeRun(input: RunInput, deps: RunDeps): Promise<RunOut
       durationMs: state.now() - state.startedAt,
       tokensIn: outcome.tokensIn,
       tokensOut: outcome.tokensOut,
-      models: [...state.models],
+      models: state.models,
     }),
   );
   return outcome;

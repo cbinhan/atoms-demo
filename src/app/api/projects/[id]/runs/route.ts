@@ -13,6 +13,7 @@ import {
 import { getRepo, type NewMessage } from "@/lib/db/repo";
 import { getIpHash, getOwnerId } from "@/lib/identity";
 import { getLlm } from "@/lib/llm/provider";
+import { createRunSignal } from "@/lib/run-signal";
 import { createSseStream, SSE_HEADERS } from "@/lib/sse/server";
 
 /** Hobby plan limit (SPEC §6.1). The run stops itself earlier, see below. */
@@ -87,13 +88,8 @@ export async function POST(request: Request, context: RouteContext<"/api/project
 
   // The run stops when the client goes away (the request is aborted or the
   // response stream is cancelled) and when the soft timeout fires.
-  const streamCancelled = new AbortController();
-  const signal = AbortSignal.any([
-    request.signal,
-    streamCancelled.signal,
-    AbortSignal.timeout(SOFT_TIMEOUT_MS),
-  ]);
-  const sse = createSseStream({ onCancel: () => streamCancelled.abort() });
+  const runSignal = createRunSignal(request, SOFT_TIMEOUT_MS);
+  const sse = createSseStream({ onCancel: runSignal.cancel });
 
   // 6–8. `executeRun` never rejects and always stores the final status.
   const finished = executeRun(
@@ -107,14 +103,23 @@ export async function POST(request: Request, context: RouteContext<"/api/project
       llm: run.llm,
       repo: run.repo,
       emit: sse.emit,
-      signal,
+      signal: runSignal.signal,
       deadline: run.startedAt + SOFT_TIMEOUT_MS,
     },
-  ).finally(() => sse.close());
+  ).finally(() => {
+    // Until here this closure keeps `runSignal`, and with it the request,
+    // alive: that is what lets a disconnect reach the run at any time.
+    runSignal.dispose();
+    sse.close();
+  });
 
-  // After a disconnect the platform may reclaim the function at any moment;
-  // `after` keeps it alive until the outcome is stored.
-  after(() => finished);
+  // When the client disconnects, the platform (Vercel with request
+  // cancellation enabled) may end the function at once: only work handed to
+  // `after`, which is `waitUntil` there, is sure to finish. The run's promise
+  // covers everything that has to be stored, including the "cancelled" status
+  // that frees the project for the next message. The promise itself is passed,
+  // not a callback: it is registered now, not when the response has closed.
+  after(finished);
 
   return new Response(sse.stream, { headers: SSE_HEADERS });
 }
