@@ -15,10 +15,12 @@ export function Composer() {
   const phase = useWorkspace((state) => state.phase);
   const stopping = useWorkspace((state) => state.stopping);
   const hasVersion = useWorkspace((state) => state.version !== null);
+  // A restore changes the current version; a run must not start from the old one.
+  const restoring = useWorkspace((state) => state.restoringId !== null);
   const [text, setText] = useState("");
 
   const message = text.trim();
-  const canSend = phase === "idle" && message.length > 0;
+  const canSend = phase === "idle" && !restoring && message.length > 0;
 
   const send = () => {
     if (!canSend) return;

@@ -6,7 +6,11 @@ import { StepList } from "@/components/chat/step-list";
 import { Markdown } from "@/components/common/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { FixButton } from "@/components/workspace/fix-button";
+import { VersionButtons } from "@/components/workspace/version-buttons";
+import { SOURCE_LABELS } from "@/components/workspace/versions-panel";
 import { useRun } from "@/hooks/use-run";
+import { issueLocation } from "@/lib/agents/fix-request";
 import type { RunRequest } from "@/lib/agents/schemas";
 import type { Issue } from "@/lib/runtime/bridge-messages";
 import type { MessageData, MessageMeta } from "@/lib/sse/events";
@@ -27,9 +31,6 @@ function formatMeta(meta: MessageMeta): string {
   if (meta.model) parts.push(meta.model);
   return parts.join(" · ");
 }
-
-const formatLocation = (issue: Issue) =>
-  issue.file ? `${issue.file}${issue.line ? `:${issue.line}` : ""}` : "";
 
 function PlanCard({ plan }: { plan: Extract<MessageData, { type: "plan" }> }) {
   return (
@@ -61,7 +62,12 @@ function PlanCard({ plan }: { plan: Extract<MessageData, { type: "plan" }> }) {
   );
 }
 
-function RemainingIssues({ issues }: { issues: readonly Issue[] }) {
+/**
+ * What the self-check still found in a version (`versions.issues`). While the
+ * version is the current one, the same fix as for runtime errors is offered.
+ */
+function RemainingIssues({ issues, versionId }: { issues: readonly Issue[]; versionId: string | null }) {
+  const isCurrent = useWorkspace((state) => versionId !== null && state.version?.id === versionId);
   return (
     <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900" data-testid="remaining-issues">
       <p className="flex items-center gap-1.5 font-medium">
@@ -71,11 +77,16 @@ function RemainingIssues({ issues }: { issues: readonly Issue[] }) {
       <ul className="mt-1 space-y-0.5">
         {issues.slice(0, 5).map((issue, index) => (
           <li key={index} className="break-words">
-            {formatLocation(issue) && <code className="mr-1.5 font-mono">{formatLocation(issue)}</code>}
+            {issueLocation(issue) && <code className="mr-1.5 font-mono">{issueLocation(issue)}</code>}
             {issue.message}
           </li>
         ))}
       </ul>
+      {isCurrent && (
+        <div className="mt-2">
+          <FixButton issues={issues} />
+        </div>
+      )}
     </div>
   );
 }
@@ -101,7 +112,9 @@ function AgentMessage({ message }: { message: ChatMessage }) {
         {message.content && <Markdown>{message.content}</Markdown>}
         {data?.type === "plan" && <PlanCard plan={data} />}
         <StepList steps={message.steps ?? []} active={streaming} />
-        {data?.type === "code" && data.issues.length > 0 && <RemainingIssues issues={data.issues} />}
+        {data?.type === "code" && data.issues.length > 0 && (
+          <RemainingIssues issues={data.issues} versionId={data.versionId} />
+        )}
         {message.meta && !streaming && (
           <p className="text-[11px] text-muted-foreground" data-testid="message-meta">
             {formatMeta(message.meta)}
@@ -143,6 +156,28 @@ export function ErrorCard({
   );
 }
 
+/** Version number, summary, and "view" / "restore" (SPEC §1.2). */
+function VersionCard({ data, summary }: { data: Extract<MessageData, { type: "version" }>; summary: string }) {
+  const isCurrent = useWorkspace((state) => state.version?.id === data.versionId);
+  return (
+    <div
+      className="flex flex-wrap items-start gap-2 rounded-lg border bg-muted/40 p-3 text-sm"
+      data-testid="version-card"
+      data-number={data.number}
+    >
+      <Badge variant={isCurrent ? "default" : "secondary"}>v{data.number}</Badge>
+      <div className="min-w-0 flex-1">
+        <p className="break-words">{summary}</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          {SOURCE_LABELS[data.source]}
+          {isCurrent && " · 当前版本"}
+        </p>
+      </div>
+      <VersionButtons versionId={data.versionId} />
+    </div>
+  );
+}
+
 export function MessageItem({ message, isLast }: { message: ChatMessage; isLast: boolean }) {
   const idle = useWorkspace((state) => state.phase === "idle");
   const hasNotice = useWorkspace((state) => state.notice !== null);
@@ -171,14 +206,7 @@ export function MessageItem({ message, isLast }: { message: ChatMessage; isLast:
     );
   }
 
-  if (data?.type === "version") {
-    return (
-      <div className="flex items-start gap-2 rounded-lg border bg-muted/40 p-3 text-sm" data-testid="version-card">
-        <Badge>v{data.number}</Badge>
-        <p className="min-w-0 flex-1 break-words">{message.content}</p>
-      </div>
-    );
-  }
+  if (data?.type === "version") return <VersionCard data={data} summary={message.content} />;
 
   return (
     <p className="text-center text-xs text-muted-foreground" data-testid="system-note">

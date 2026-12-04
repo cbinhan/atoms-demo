@@ -5,17 +5,20 @@ import dynamic from "next/dynamic";
 import { useMemo } from "react";
 
 import { cn } from "@/lib/utils";
-import { fileContent, useWorkspace, visiblePaths } from "@/stores/workspace-store";
+import { fileContent, shownDraft, shownFiles, useWorkspace, visiblePaths } from "@/stores/workspace-store";
 
 const CodeView = dynamic(() => import("./code-view").then((module) => module.CodeView), {
   ssr: false,
   loading: () => <p className="p-4 text-sm text-muted-foreground">正在加载代码视图…</p>,
 });
 
-/** File list plus read-only code; follows the file being written (SPEC §1.2). */
+/**
+ * File list plus read-only code; follows the file being written (SPEC §1.2).
+ * Shows the viewed version instead of the current one while there is one.
+ */
 export function CodePanel() {
-  const files = useWorkspace((state) => state.files);
-  const draft = useWorkspace((state) => state.draft);
+  const files = useWorkspace(shownFiles);
+  const draft = useWorkspace(shownDraft);
   const selectedPath = useWorkspace((state) => state.selectedPath);
   const followWriting = useWorkspace((state) => state.followWriting);
   const selectFile = useWorkspace((state) => state.selectFile);

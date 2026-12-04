@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import type { MessageDTO, ProjectDTO, RunEvent, VersionDTO, WorkspaceDTO } from "@/lib/sse/events";
+import { fixRequestText } from "@/lib/agents/fix-request";
+import type {
+  MessageDTO,
+  ProjectDTO,
+  RestoreResultDTO,
+  RunEvent,
+  VersionDTO,
+  WorkspaceDTO,
+} from "@/lib/sse/events";
 import {
   applySnapshot,
   beginRun,
+  exitViewing,
   fileContent,
   initialState,
   LOCAL_USER_MESSAGE_ID,
@@ -11,7 +20,12 @@ import {
   reduceRunEvent,
   reduceRunEvents,
   requestFailed,
+  shownDraft,
+  shownFiles,
+  shownVersion,
   streamEnded,
+  versionRestored,
+  viewVersion,
   visiblePaths,
   type WorkspaceState,
 } from "@/stores/workspace-store";
@@ -333,5 +347,126 @@ describe("progressText", () => {
   it("says so while stopping or waiting", () => {
     expect(progressText({ ...running(), stopping: true })).toBe("正在停止…");
     expect(progressText(streamEnded(running()))).toBe("正在等待上一次生成结束…");
+  });
+});
+
+describe("fix requests", () => {
+  it("show the request written from the issues at once", () => {
+    const issues = [{ kind: "runtime" as const, message: "boom", file: "js/app.js", line: 3 }];
+    const state = beginRun(fresh(), { trigger: "fix", issues }, now);
+    expect(state.phase).toBe("running");
+    expect(state.messages.at(-1)).toMatchObject({
+      id: LOCAL_USER_MESSAGE_ID,
+      role: "user",
+      content: fixRequestText(issues),
+    });
+  });
+});
+
+describe("versions", () => {
+  const V1_FILES = { "index.html": "<p>1</p>", "js/old.js": "1;" };
+  const V2_FILES = { "index.html": "<p>2</p>", "js/app.js": "2;" };
+
+  /** A project at v2 with v1 before it. */
+  const atV2 = () =>
+    initialState(
+      workspace({
+        project: { ...project, currentVersionId: "v2" },
+        version: version(2),
+        files: V2_FILES,
+        versions: [version(2), version(1)],
+      }),
+    );
+
+  it("starts with the server's list", () => {
+    expect(atV2().versions.map((v) => v.number)).toEqual([2, 1]);
+    expect(atV2().viewing).toBeNull();
+  });
+
+  it("a new version goes to the top of the list, once", () => {
+    const created: RunEvent = { type: "version.created", version: version(3), files: V2_FILES };
+    const state = apply(atV2(), created, created);
+    expect(state.versions.map((v) => v.number)).toEqual([3, 2, 1]);
+  });
+
+  it("viewing an older version shows its files without touching the current ones", () => {
+    const before = { ...atV2(), tab: "versions" as const, selectedPath: "js/app.js" };
+    const state = viewVersion(before, { version: version(1), files: V1_FILES });
+
+    expect(shownVersion(state)?.number).toBe(1);
+    expect(shownFiles(state)).toBe(V1_FILES);
+    expect(state.version?.number).toBe(2);
+    expect(state.files).toBe(V2_FILES);
+    // From the versions tab straight to what it looks like.
+    expect(state.tab).toBe("preview");
+    // The selected file does not exist in v1.
+    expect(state.selectedPath).toBe("index.html");
+    expect(visiblePaths({ files: shownFiles(state), draft: shownDraft(state) })).toEqual(["index.html", "js/old.js"]);
+  });
+
+  it("a run's draft is not shown over a viewed version", () => {
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    const withDraft: WorkspaceState = {
+      ...viewing,
+      draft: { files: { "js/new.js": "x" }, complete: {}, deleted: [], writingPath: "js/new.js" },
+    };
+    expect(shownDraft(withDraft)).toBeNull();
+  });
+
+  it("viewing the current version, or going back, shows the current one", () => {
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    expect(exitViewing(viewing).viewing).toBeNull();
+    expect(viewVersion(viewing, { version: version(2), files: V2_FILES }).viewing).toBeNull();
+    expect(shownFiles(exitViewing(viewing))).toBe(V2_FILES);
+  });
+
+  it("sending a message or a fix ends the view", () => {
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    expect(beginRun(viewing, { trigger: "message", message: "改一下" }, now).viewing).toBeNull();
+  });
+
+  it("a restore makes the copy current, lists it and shows its card", () => {
+    const viewing = { ...viewVersion(atV2(), { version: version(1), files: V1_FILES }), restoringId: "v1" };
+    const restored: VersionDTO = { ...version(3), source: "restore", summary: "恢复自 v1" };
+    const card = message({
+      id: "card-3",
+      role: "system",
+      agent: null,
+      runId: null,
+      kind: "version",
+      content: "恢复自 v1",
+      data: { type: "version", versionId: "v3", number: 3, source: "restore" },
+    });
+    const result: RestoreResultDTO = {
+      version: restored,
+      files: V1_FILES,
+      project: { ...project, currentVersionId: "v3" },
+      message: card,
+    };
+
+    const state = versionRestored(viewing, result);
+    expect(state).toMatchObject({ viewing: null, restoringId: null });
+    expect(state.version).toEqual(restored);
+    expect(state.files).toBe(V1_FILES);
+    expect(state.project.currentVersionId).toBe("v3");
+    expect(state.versions.map((v) => v.number)).toEqual([3, 2, 1]);
+    expect(state.messages.at(-1)).toEqual(card);
+    // Applying it twice changes nothing more.
+    expect(versionRestored(state, result).messages.filter((m) => m.id === "card-3")).toHaveLength(1);
+  });
+
+  it("a snapshot keeps a view of a version that is still older, and ends one that became current", () => {
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    const same = workspace({ version: version(2), files: V2_FILES, versions: [version(2), version(1)] });
+    expect(applySnapshot(viewing, same).viewing?.version.number).toBe(1);
+
+    const viewingV2 = { ...atV2(), viewing: { version: version(2), files: V2_FILES } };
+    const nowCurrent = workspace({ version: version(2), files: V2_FILES, versions: [version(2), version(1)] });
+    expect(applySnapshot(viewingV2, nowCurrent).viewing).toBeNull();
+
+    const later = workspace({ version: version(3), files: V2_FILES, versions: [version(3), version(2), version(1)] });
+    const state = applySnapshot(viewing, later);
+    expect(state.versions.map((v) => v.number)).toEqual([3, 2, 1]);
+    expect(state.viewing?.version.number).toBe(1);
   });
 });

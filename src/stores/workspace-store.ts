@@ -4,14 +4,17 @@ import { createContext, useContext } from "react";
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 
+import { fixRequestText } from "@/lib/agents/fix-request";
 import type { RunRequest } from "@/lib/agents/schemas";
 import { ENTRY_FILE } from "@/lib/runtime/contract";
 import type {
   MessageDTO,
   ProjectDTO,
+  RestoreResultDTO,
   RunErrorCode,
   RunEvent,
   VersionDTO,
+  VersionFilesDTO,
   WorkspaceDTO,
 } from "@/lib/sse/events";
 
@@ -51,7 +54,7 @@ export type LocalNotice = {
   request: RunRequest | null;
 };
 
-export type WorkspaceTab = "preview" | "code";
+export type WorkspaceTab = "preview" | "code" | "versions";
 
 export type WorkspaceState = {
   project: ProjectDTO;
@@ -59,6 +62,17 @@ export type WorkspaceState = {
   /** The current version and its files; the preview shows exactly these. */
   version: VersionDTO | null;
   files: Record<string, string>;
+  /** Every version, newest first, without files. */
+  versions: VersionDTO[];
+  /**
+   * An older version shown read-only in the preview and the code tab instead
+   * of the current one (SPEC §9); null shows the current version.
+   */
+  viewing: VersionFilesDTO | null;
+  /** A version whose files are being fetched for viewing. */
+  viewLoadingId: string | null;
+  /** A version being restored; nothing else may change meanwhile. */
+  restoringId: string | null;
   draft: Draft | null;
   phase: RunPhase;
   /** The user pressed stop and the run has not ended yet. */
@@ -75,9 +89,23 @@ export const LOCAL_USER_MESSAGE_ID = "local:user";
 
 const EMPTY_DRAFT: Draft = { files: {}, complete: {}, deleted: [], writingPath: null };
 
+const hasPath = (files: Record<string, string>, path: string | null): path is string =>
+  path !== null && Object.prototype.hasOwnProperty.call(files, path);
+
 function firstPath(files: Record<string, string>): string | null {
-  if (Object.prototype.hasOwnProperty.call(files, ENTRY_FILE)) return ENTRY_FILE;
+  if (hasPath(files, ENTRY_FILE)) return ENTRY_FILE;
   return Object.keys(files).sort()[0] ?? null;
+}
+
+/** Keeps the selected file if `files` has it, else falls back to the first. */
+const keepSelection = (selected: string | null, files: Record<string, string>) =>
+  hasPath(files, selected) ? selected : firstPath(files);
+
+/** Puts a version into the newest-first list, once. */
+function withVersion(versions: readonly VersionDTO[], version: VersionDTO): VersionDTO[] {
+  return [version, ...versions.filter((known) => known.id !== version.id)].sort(
+    (a, b) => b.number - a.number,
+  );
 }
 
 export function initialState(workspace: WorkspaceDTO): WorkspaceState {
@@ -87,6 +115,10 @@ export function initialState(workspace: WorkspaceDTO): WorkspaceState {
     messages: workspace.messages,
     version: workspace.version,
     files,
+    versions: workspace.versions,
+    viewing: null,
+    viewLoadingId: null,
+    restoringId: null,
     draft: null,
     phase: workspace.activeRun ? "settling" : "idle",
     stopping: false,
@@ -111,28 +143,32 @@ function patchMessage(
   return messages.map((message) => (message.id === id ? patch(message) : message));
 }
 
-/** The user sent a message: show it at once and start following the run. */
+/**
+ * The user sent a message or asked for a fix: show the request at once and
+ * start following the run. The work happens on the current version, so a
+ * read-only view of an older one ends.
+ */
 export function beginRun(state: WorkspaceState, request: RunRequest, now: Date): WorkspaceState {
   const messages = withoutUnfinished(state.messages).filter(
     (message) => message.id !== LOCAL_USER_MESSAGE_ID,
   );
-  if (request.trigger === "message") {
-    messages.push({
-      id: LOCAL_USER_MESSAGE_ID,
-      projectId: state.project.id,
-      runId: null,
-      role: "user",
-      agent: null,
-      kind: "text",
-      content: request.message,
-      data: null,
-      steps: null,
-      meta: null,
-      createdAt: now.toISOString(),
-    });
-  }
+  messages.push({
+    id: LOCAL_USER_MESSAGE_ID,
+    projectId: state.project.id,
+    runId: null,
+    role: "user",
+    agent: null,
+    kind: "text",
+    // The server stores the same text for a fix request.
+    content:
+      request.trigger === "message" ? request.message : fixRequestText(request.issues, request.message),
+    data: null,
+    steps: null,
+    meta: null,
+    createdAt: now.toISOString(),
+  });
   return {
-    ...state,
+    ...exitViewing(state),
     messages,
     draft: null,
     phase: "running",
@@ -272,23 +308,18 @@ export function reduceRunEvent(state: WorkspaceState, event: RunEvent): Workspac
       };
     }
 
-    case "version.created": {
+    case "version.created":
       // Version and files change together: the preview is keyed by the
       // version id and must never see one without the other.
-      const selected =
-        state.selectedPath !== null &&
-        Object.prototype.hasOwnProperty.call(event.files, state.selectedPath)
-          ? state.selectedPath
-          : firstPath(event.files);
       return {
         ...state,
         version: event.version,
         files: event.files,
+        versions: withVersion(state.versions, event.version),
         draft: null,
         project: { ...state.project, currentVersionId: event.version.id },
-        selectedPath: selected,
+        selectedPath: keepSelection(state.selectedPath, event.files),
       };
-    }
 
     case "project.updated":
       return { ...state, project: { ...state.project, ...event.project } };
@@ -325,26 +356,90 @@ export function requestFailed(state: WorkspaceState, notice: LocalNotice): Works
 /** Replaces what the server knows better; keeps what only this tab knows. */
 export function applySnapshot(state: WorkspaceState, workspace: WorkspaceDTO): WorkspaceState {
   const files = workspace.files ?? {};
-  const selected =
-    state.selectedPath !== null && Object.prototype.hasOwnProperty.call(files, state.selectedPath)
-      ? state.selectedPath
-      : firstPath(files);
+  // A view stays open while its version is still an older one.
+  const viewing =
+    state.viewing &&
+    state.viewing.version.id !== workspace.version?.id &&
+    workspace.versions.some((version) => version.id === state.viewing?.version.id)
+      ? state.viewing
+      : null;
   return {
     ...state,
     project: workspace.project,
     messages: workspace.messages,
     version: workspace.version,
     files,
+    versions: workspace.versions,
+    viewing,
     draft: null,
     phase: workspace.activeRun ? "settling" : "idle",
     stopping: workspace.activeRun ? state.stopping : false,
-    selectedPath: selected,
+    selectedPath: keepSelection(state.selectedPath, viewing?.files ?? files),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Versions (SPEC §9)
+// ---------------------------------------------------------------------------
+
+/**
+ * Shows a version read-only in the preview and the code tab. Viewing the
+ * current version is the same as going back to it.
+ */
+export function viewVersion(state: WorkspaceState, view: VersionFilesDTO): WorkspaceState {
+  if (view.version.id === state.version?.id) return exitViewing(state);
+  return {
+    ...state,
+    viewing: view,
+    viewLoadingId: null,
+    tab: state.tab === "versions" ? "preview" : state.tab,
+    selectedPath: keepSelection(state.selectedPath, view.files),
+  };
+}
+
+/** Back to the current version. */
+export function exitViewing(state: WorkspaceState): WorkspaceState {
+  if (state.viewing === null && state.viewLoadingId === null) return state;
+  return {
+    ...state,
+    viewing: null,
+    viewLoadingId: null,
+    selectedPath: keepSelection(state.selectedPath, state.files),
+  };
+}
+
+/** The restored copy is the new current version, announced by its card. */
+export function versionRestored(state: WorkspaceState, result: RestoreResultDTO): WorkspaceState {
+  const known = state.messages.some((message) => message.id === result.message.id);
+  return {
+    ...state,
+    project: result.project,
+    version: result.version,
+    files: result.files,
+    versions: withVersion(state.versions, result.version),
+    messages: known ? state.messages : [...state.messages, result.message],
+    viewing: null,
+    viewLoadingId: null,
+    restoringId: null,
+    selectedPath: keepSelection(state.selectedPath, result.files),
   };
 }
 
 // ---------------------------------------------------------------------------
 // Selectors
 // ---------------------------------------------------------------------------
+
+/** The files on show: the viewed version's, or the current ones. */
+export const shownFiles = (state: Pick<WorkspaceState, "files" | "viewing">) =>
+  state.viewing?.files ?? state.files;
+
+/** A run's draft is only shown over the current version. */
+export const shownDraft = (state: Pick<WorkspaceState, "draft" | "viewing">) =>
+  state.viewing ? null : state.draft;
+
+/** The version on show; null before the first one. */
+export const shownVersion = (state: Pick<WorkspaceState, "version" | "viewing">) =>
+  state.viewing?.version ?? state.version;
 
 /** Paths for the code tab: the current version overlaid with the draft. */
 export function visiblePaths(state: Pick<WorkspaceState, "files" | "draft">): string[] {
@@ -393,6 +488,11 @@ export type WorkspaceActions = {
   setNotice: (notice: LocalNotice | null) => void;
   setTab: (tab: WorkspaceTab) => void;
   selectFile: (path: string) => void;
+  setViewLoading: (versionId: string | null) => void;
+  viewVersion: (view: VersionFilesDTO) => void;
+  exitViewing: () => void;
+  setRestoring: (versionId: string | null) => void;
+  versionRestored: (result: RestoreResultDTO) => void;
 };
 
 export type WorkspaceStore = StoreApi<WorkspaceState & WorkspaceActions>;
@@ -410,6 +510,11 @@ export function createWorkspaceStore(workspace: WorkspaceDTO): WorkspaceStore {
     setTab: (tab) => set({ tab }),
     // Picking a file by hand stops the code tab from jumping to others.
     selectFile: (path) => set({ selectedPath: path, followWriting: false }),
+    setViewLoading: (versionId) => set({ viewLoadingId: versionId }),
+    viewVersion: (view) => set((state) => viewVersion(state, view)),
+    exitViewing: () => set((state) => exitViewing(state)),
+    setRestoring: (versionId) => set({ restoringId: versionId }),
+    versionRestored: (result) => set((state) => versionRestored(state, result)),
   }));
 }
 

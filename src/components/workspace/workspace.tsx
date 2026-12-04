@@ -8,7 +8,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodePanel } from "@/components/workspace/code-panel";
 import { PreviewPanel } from "@/components/workspace/preview-panel";
 import { TopBar } from "@/components/workspace/top-bar";
+import { VersionsPanel } from "@/components/workspace/versions-panel";
+import { ViewingBanner } from "@/components/workspace/viewing-banner";
 import { RunController, RunControllerContext, takePendingPrompt } from "@/hooks/use-run";
+import { VersionController, VersionControllerContext } from "@/hooks/use-versions";
 import type { WorkspaceDTO } from "@/lib/sse/events";
 import {
   createWorkspaceStore,
@@ -33,6 +36,7 @@ const PANELS = [
 function RightPane() {
   const tab = useWorkspace((state) => state.tab);
   const setTab = useWorkspace((state) => state.setTab);
+  const versionCount = useWorkspace((state) => state.versions.length);
 
   return (
     <Tabs value={tab} onValueChange={(value) => setTab(value as WorkspaceTab)} className="h-full gap-0">
@@ -40,13 +44,20 @@ function RightPane() {
         <TabsList>
           <TabsTrigger value="preview">预览</TabsTrigger>
           <TabsTrigger value="code">代码</TabsTrigger>
+          <TabsTrigger value="versions" data-testid="versions-tab">
+            版本{versionCount > 0 ? ` ${versionCount}` : ""}
+          </TabsTrigger>
         </TabsList>
       </div>
+      <ViewingBanner />
       <TabsContent value="preview" forceMount className={PANE}>
         <PreviewPanel />
       </TabsContent>
       <TabsContent value="code" forceMount className={PANE}>
         <CodePanel />
+      </TabsContent>
+      <TabsContent value="versions" className={PANE}>
+        <VersionsPanel />
       </TabsContent>
     </Tabs>
   );
@@ -57,6 +68,7 @@ export function Workspace({ initial }: { initial: WorkspaceDTO }) {
   const projectId = initial.project.id;
   const [store] = useState(() => createWorkspaceStore(initial));
   const [controller] = useState(() => new RunController(store, projectId));
+  const [versions] = useState(() => new VersionController(store, projectId));
 
   // Once per workspace, not once per effect run: development double-mounts
   // and a route coming back from the background must not repeat it.
@@ -75,18 +87,20 @@ export function Workspace({ initial }: { initial: WorkspaceDTO }) {
   return (
     <WorkspaceStoreContext.Provider value={store}>
       <RunControllerContext.Provider value={controller}>
-        <div className="flex h-dvh flex-col overflow-hidden bg-background">
-          <TopBar />
-          <ResizablePanelGroup orientation="horizontal" className={PANELS}>
-            <ResizablePanel defaultSize="38%" minSize="320px">
-              <ChatPanel />
-            </ResizablePanel>
-            <ResizableHandle withHandle />
-            <ResizablePanel defaultSize="62%" minSize="360px">
-              <RightPane />
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        </div>
+        <VersionControllerContext.Provider value={versions}>
+          <div className="flex h-dvh flex-col overflow-hidden bg-background">
+            <TopBar />
+            <ResizablePanelGroup orientation="horizontal" className={PANELS}>
+              <ResizablePanel defaultSize="38%" minSize="320px">
+                <ChatPanel />
+              </ResizablePanel>
+              <ResizableHandle withHandle />
+              <ResizablePanel defaultSize="62%" minSize="360px">
+                <RightPane />
+              </ResizablePanel>
+            </ResizablePanelGroup>
+          </div>
+        </VersionControllerContext.Provider>
       </RunControllerContext.Provider>
     </WorkspaceStoreContext.Provider>
   );

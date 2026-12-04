@@ -63,9 +63,13 @@ export class RunController {
     private readonly projectId: string,
   ) {}
 
-  /** Sends a request and follows the run to its end. */
+  /**
+   * Sends a request and follows the run to its end. Not while a run or a
+   * restore is going on: either would change what the run starts from.
+   */
   start = (request: RunRequest): void => {
-    if (this.store.getState().phase !== "idle") return;
+    const { phase, restoringId } = this.store.getState();
+    if (phase !== "idle" || restoringId !== null) return;
     void this.follow(request);
   };
 
