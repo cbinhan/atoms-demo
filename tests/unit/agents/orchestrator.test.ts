@@ -1,0 +1,757 @@
+import { describe, expect, it } from "vitest";
+
+import { executeRun, STOPPED_TEXT, type RunOutcome } from "@/lib/agents/orchestrator";
+import type { RunRequest } from "@/lib/agents/schemas";
+import { createMockLlm, MOCK_KEYWORDS } from "@/lib/llm/mock";
+import { MOCK_APP_FILES } from "@/lib/llm/mock-app";
+import { LlmError, type Llm } from "@/lib/llm/types";
+import { MAX_FILES } from "@/lib/runtime/contract";
+import { staticCheck } from "@/lib/runtime/static-check";
+import type { ActivityStep, MessageDTO, ProjectDTO, RunEvent } from "@/lib/sse/events";
+
+import { FakeRepo } from "../../helpers/fake-repo";
+import { ALEX_USAGE, alexReply, MIKE_USAGE, scriptedLlm } from "../../helpers/scripted-llm";
+
+const RUN_ID = "run-1";
+
+const GOOD_INDEX = '<!doctype html>\n<html><body><p id="out"></p><script src="js/app.js"></script></body></html>';
+const GOOD_APP = 'document.getElementById("out").textContent = "hi";';
+const BAD_APP = 'document.getElementById("out".textContent = ;';
+const GOOD_FILES = { "index.html": GOOD_INDEX, "js/app.js": GOOD_APP };
+
+type Harness = {
+  repo: FakeRepo;
+  project: ProjectDTO;
+  events: RunEvent[];
+  outcome: RunOutcome;
+  logs: string[];
+};
+
+type Options = {
+  llm: Llm;
+  repo?: FakeRepo;
+  project?: ProjectDTO;
+  message?: string;
+  request?: RunRequest;
+  controller?: AbortController;
+  onEvent?: (event: RunEvent, controller: AbortController) => void;
+  /** Milliseconds from the start of the run to the soft timeout. */
+  deadlineIn?: number;
+  runId?: string;
+};
+
+async function run(options: Options): Promise<Harness> {
+  const repo = options.repo ?? new FakeRepo();
+  const project = options.project ?? repo.seedProject();
+  const controller = options.controller ?? new AbortController();
+  const request: RunRequest = options.request ?? {
+    trigger: "message",
+    message: options.message ?? "做一个记账本",
+  };
+  const runId = options.runId ?? RUN_ID;
+
+  // A clock that moves 10 ms every time it is read.
+  let time = Date.parse("2026-06-01T08:00:00.000Z");
+  const now = () => (time += 10);
+  let ids = 0;
+
+  const started = await repo.startRun({
+    runId,
+    projectId: project.id,
+    ownerId: "owner-1",
+    ipHash: "hash",
+    trigger: request.trigger,
+    userMessage:
+      request.trigger === "message"
+        ? {
+            id: `user-${runId}`,
+            projectId: project.id,
+            runId,
+            role: "user",
+            agent: null,
+            kind: "text",
+            content: request.message,
+            data: null,
+            steps: null,
+            meta: null,
+            createdAt: new Date(now()),
+          }
+        : null,
+    now: new Date(time),
+  });
+  if (!started.ok) throw new Error("test setup: project is busy");
+
+  const events: RunEvent[] = [];
+  const logs: string[] = [];
+  const startedAt = time;
+  const outcome = await executeRun(
+    { runId, project, request, userMessage: started.userMessage },
+    {
+      llm: options.llm,
+      repo,
+      signal: controller.signal,
+      emit: (event) => {
+        events.push(event);
+        options.onEvent?.(event, controller);
+      },
+      newId: () => `id-${++ids}`,
+      now,
+      deadline: options.deadlineIn === undefined ? undefined : startedAt + options.deadlineIn,
+      log: (line) => logs.push(line),
+    },
+  );
+  return { repo, project, events, outcome, logs };
+}
+
+const types = (events: RunEvent[]) => events.map((event) => event.type);
+const indexOf = (events: RunEvent[], match: (event: RunEvent) => boolean) => events.findIndex(match);
+
+function completed(events: RunEvent[], agent: "mike" | "alex"): MessageDTO | undefined {
+  for (const event of events) {
+    if (event.type === "agent.completed" && event.message.agent === agent) return event.message;
+  }
+  return undefined;
+}
+
+function stepsOf(message: MessageDTO | undefined): Array<Pick<ActivityStep, "kind" | "status">> {
+  return (message?.steps ?? []).map(({ kind, status }) => ({ kind, status }));
+}
+
+const instantMock = () => createMockLlm({ chunkDelayMs: null, planDelayMs: 0 });
+const timeoutReason = () => new DOMException("The operation timed out.", "TimeoutError");
+
+describe("executeRun: create", () => {
+  it("goes Mike → Alex → check → version → completed", async () => {
+    const { events, outcome } = await run({ llm: instantMock() });
+    expect(outcome.status).toBe("succeeded");
+
+    expect(types(events).slice(0, 3)).toEqual(["run.started", "message.created", "agent.started"]);
+    expect(events.at(-1)).toMatchObject({ type: "run.completed", runId: RUN_ID, versionId: outcome.versionId });
+
+    const mikeDone = indexOf(events, (e) => e.type === "agent.completed" && e.message.agent === "mike");
+    const alexStart = indexOf(events, (e) => e.type === "agent.started" && e.agent === "alex");
+    const firstFile = indexOf(events, (e) => e.type === "file.delta");
+    const check = indexOf(events, (e) => e.type === "agent.step" && e.step.kind === "check");
+    const alexDone = indexOf(events, (e) => e.type === "agent.completed" && e.message.agent === "alex");
+    const version = indexOf(events, (e) => e.type === "version.created");
+    const order = [0, mikeDone, alexStart, firstFile, check, alexDone, version, events.length - 1];
+    expect(order.every((position) => position >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("streams each file in chunks that add up to the completed content", async () => {
+    const { events } = await run({ llm: instantMock() });
+    const streamed: Record<string, string> = {};
+    const finished: Record<string, string> = {};
+    for (const event of events) {
+      if (event.type === "file.delta") streamed[event.path] = (streamed[event.path] ?? "") + event.chunk;
+      if (event.type === "file.completed") finished[event.path] = event.content;
+    }
+    expect(finished).toEqual(MOCK_APP_FILES);
+    expect(streamed).toEqual(MOCK_APP_FILES);
+  });
+
+  it("stores the messages, the version, the plan and the run", async () => {
+    const { repo, project, events, outcome } = await run({ llm: instantMock() });
+
+    const stored = await repo.listMessages(project.id);
+    expect(stored.map((m) => [m.role, m.agent, m.kind])).toEqual([
+      ["user", null, "text"],
+      ["agent", "mike", "plan"],
+      ["agent", "alex", "code"],
+      ["system", null, "version"],
+    ]);
+    const stamps = stored.map((m) => Date.parse(m.createdAt));
+    expect(stamps.every((stamp, i) => i === 0 || stamp > stamps[i - 1])).toBe(true);
+    expect(stored.every((m) => m.runId === RUN_ID)).toBe(true);
+
+    // What the client was sent is what was stored.
+    expect(completed(events, "mike")).toEqual(stored[1]);
+    expect(completed(events, "alex")).toEqual(stored[2]);
+
+    const saved = repo.projects.get(project.id);
+    expect(saved?.title).toBe("记账本");
+    expect(saved?.icon).toBe("💰");
+    expect(saved?.currentVersionId).toBe(outcome.versionId);
+    expect(saved?.plan?.requirements.map((r) => r.id)).toEqual(["R1", "R2", "R3", "R4", "R5"]);
+    expect(saved?.plan?.files.map((f) => f.path)).toEqual(Object.keys(MOCK_APP_FILES));
+    expect(saved?.plan?.files.every((f) => f.purpose !== "")).toBe(true);
+
+    const version = repo.versions.get(outcome.versionId ?? "");
+    expect(version?.files).toEqual(MOCK_APP_FILES);
+    expect(version?.version).toMatchObject({ number: 1, source: "generate", issues: null });
+    expect(staticCheck(version?.files ?? {}).ok).toBe(true);
+
+    expect(repo.runs.get(RUN_ID)).toMatchObject({ status: "succeeded", versionId: outcome.versionId });
+    expect(repo.runs.get(RUN_ID)?.tokensOut).toBeGreaterThan(0);
+    expect(outcome.tokensIn).toBe(repo.runs.get(RUN_ID)?.tokensIn);
+  });
+
+  it("gives Mike a plan card and Alex steps, meta and the version", async () => {
+    const { events, outcome } = await run({ llm: instantMock() });
+
+    const mike = completed(events, "mike");
+    expect(mike?.data).toMatchObject({ type: "plan", title: "记账本", icon: "💰" });
+    expect(mike?.content).toContain("Alex");
+    expect(stepsOf(mike)).toEqual([{ kind: "plan", status: "done" }]);
+    expect(mike?.meta).toMatchObject({ model: "mock/mike" });
+
+    const alex = completed(events, "alex");
+    expect(stepsOf(alex)).toEqual([
+      { kind: "write_file", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "check", status: "done" },
+    ]);
+    expect(alex?.steps?.map((s) => s.label).slice(0, 4)).toEqual(
+      Object.keys(MOCK_APP_FILES).map((path) => `写入 ${path}`),
+    );
+    expect(new Set(alex?.steps?.map((s) => s.id)).size).toBe(5);
+    expect(alex?.data).toMatchObject({ type: "code", versionId: outcome.versionId, versionNumber: 1, issues: [] });
+    expect(alex?.meta?.model).toBe("mock/alex");
+    expect(alex?.meta?.durationMs).toBeGreaterThan(0);
+    expect(alex?.meta?.tokensIn).toBeGreaterThan(0);
+    expect(alex?.meta?.tokensOut).toBeGreaterThan(0);
+    // Intro and summary, never code.
+    expect(alex?.content).toContain("记账本");
+    expect(alex?.content).not.toContain("<file");
+    expect(alex?.content).not.toContain("function");
+  });
+
+  it("announces the project's new title before Alex starts and the version afterwards", async () => {
+    const { events, outcome } = await run({ llm: instantMock() });
+    const updates = events.filter((e) => e.type === "project.updated");
+    expect(updates[0].project).toMatchObject({ title: "记账本", icon: "💰" });
+    expect(updates[0].project.plan?.requirements).toHaveLength(5);
+    expect(updates.at(-1)?.project.currentVersionId).toBe(outcome.versionId);
+
+    const created = events.find((e) => e.type === "version.created");
+    expect(created?.files).toEqual(MOCK_APP_FILES);
+    const card = events.filter((e) => e.type === "message.created").at(-1);
+    expect(card?.message).toMatchObject({ kind: "version", data: { type: "version", number: 1 } });
+  });
+
+  it("gives Mike the user's message but no history, and Alex the brief and the user's words", async () => {
+    const llm = scriptedLlm({ alex: [{ text: alexReply(GOOD_FILES) }] });
+    await run({ llm, message: "做一个打招呼的页面" });
+    const [mikeCall, alexCall] = llm.calls;
+    expect(mikeCall.prompt).toContain("## 本轮用户消息\n做一个打招呼的页面");
+    expect(mikeCall.prompt).toContain("还没有版本");
+    expect(mikeCall.prompt).not.toContain("最近的对话");
+    expect(mikeCall.userMessage).toBe("做一个打招呼的页面");
+    expect(alexCall.purpose).toBe("write");
+    expect(alexCall.prompt).toContain("Mike 的安排：做一个最简单的页面。");
+    expect(alexCall.prompt).toContain("用户原话：做一个打招呼的页面");
+    expect(alexCall.prompt).toContain("R1 显示一行文字");
+  });
+
+  it("writes one structured log line", async () => {
+    const { logs, outcome } = await run({ llm: instantMock() });
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0])).toMatchObject({
+      event: "run",
+      runId: RUN_ID,
+      projectId: "project-1",
+      status: "succeeded",
+      tokensIn: outcome.tokensIn,
+      tokensOut: outcome.tokensOut,
+      models: ["mock/mike", "mock/alex"],
+    });
+    expect(JSON.parse(logs[0]).durationMs).toBeGreaterThan(0);
+  });
+});
+
+describe("executeRun: question and intent", () => {
+  it("a question on a project with a version produces no version", async () => {
+    const repo = new FakeRepo();
+    const seeded = repo.seedProject({ title: "记账本" });
+    repo.seedVersion(seeded.id, MOCK_APP_FILES);
+    const project = (await repo.getProjectForOwner(seeded.id, "owner-1")) as ProjectDTO;
+
+    const { events, outcome } = await run({
+      llm: instantMock(),
+      repo,
+      project,
+      message: `${MOCK_KEYWORDS.question} 数据存在哪里？`,
+    });
+
+    expect(outcome).toMatchObject({ status: "succeeded", versionId: undefined });
+    expect(types(events)).not.toContain("version.created");
+    expect(events.some((e) => e.type === "agent.started" && e.agent === "alex")).toBe(false);
+    expect(events.at(-1)).toEqual({ type: "run.completed", runId: RUN_ID });
+
+    const mike = completed(events, "mike");
+    expect(mike).toMatchObject({ kind: "text", data: null });
+    expect(mike?.content).toContain("本地存储");
+    expect(repo.versions.size).toBe(1);
+    expect(repo.projects.get(project.id)?.title).toBe("记账本");
+    expect(repo.runs.get(RUN_ID)).toMatchObject({ status: "succeeded", versionId: null });
+    expect(repo.runs.get(RUN_ID)?.tokensIn).toBeGreaterThan(0);
+  });
+
+  it("a project without a version is always created, even if Mike calls it a question", async () => {
+    const { repo, events, outcome } = await run({
+      llm: instantMock(),
+      message: `${MOCK_KEYWORDS.question} 你能做什么？`,
+    });
+    expect(outcome.status).toBe("succeeded");
+    expect(outcome.versionId).toBeDefined();
+    const mike = completed(events, "mike");
+    expect(mike?.kind).toBe("plan");
+    // No title or requirements came with the "question": fall back to what there is.
+    expect(repo.projects.get("project-1")?.title).toBe("临时标题");
+    expect(repo.projects.get("project-1")?.plan?.requirements).toHaveLength(1);
+  });
+
+  it("a second 'create' on a project with a version is treated as an edit, which is not carried out yet", async () => {
+    const repo = new FakeRepo();
+    const seeded = repo.seedProject({ title: "原来的标题" });
+    repo.seedVersion(seeded.id, GOOD_FILES);
+    const project = (await repo.getProjectForOwner(seeded.id, "owner-1")) as ProjectDTO;
+    const llm = scriptedLlm({ mike: { intent: "create", title: "新标题" } });
+
+    const { events, outcome } = await run({ llm, repo, project, message: "把按钮改成绿色" });
+
+    expect(outcome).toMatchObject({ status: "succeeded", versionId: undefined });
+    expect(llm.calls).toHaveLength(1);
+    expect(completed(events, "mike")?.content).toContain("下一步开放");
+    expect(repo.projects.get(project.id)?.title).toBe("原来的标题");
+    expect(repo.versions.size).toBe(1);
+    expect(llm.calls[0].prompt).toContain("当前是 v1");
+  });
+
+  it("a fix run is refused until Step 4", async () => {
+    const { events, outcome, repo } = await run({
+      llm: scriptedLlm(),
+      request: { trigger: "fix", issues: [{ kind: "runtime", message: "boom" }] },
+    });
+    expect(outcome.status).toBe("failed");
+    expect(events.at(-1)).toMatchObject({ type: "run.failed", error: { code: "validation_error", retryable: false } });
+    expect(repo.runs.get(RUN_ID)?.status).toBe("failed");
+  });
+});
+
+describe("executeRun: self-check and repair", () => {
+  it("[mock:syntax-error] is repaired exactly once and ends with a clean version", async () => {
+    const llm = instantMock();
+    const purposes: string[] = [];
+    const spied: Llm = {
+      generateObject: (call) => llm.generateObject(call),
+      streamText: (call) => {
+        purposes.push(call.purpose);
+        return llm.streamText(call);
+      },
+    };
+    const { repo, events, outcome } = await run({
+      llm: spied,
+      message: `做一个记账本 ${MOCK_KEYWORDS.syntaxError}`,
+    });
+
+    expect(purposes).toEqual(["write", "repair"]);
+    expect(outcome.status).toBe("succeeded");
+    const alex = completed(events, "alex");
+    expect(stepsOf(alex)).toEqual([
+      { kind: "write_file", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "check", status: "error" },
+      { kind: "fix", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "check", status: "done" },
+    ]);
+    expect(alex?.steps?.[4].detail).toBe("发现 1 个问题");
+    expect(alex?.data).toMatchObject({ issues: [] });
+
+    const version = repo.versions.get(outcome.versionId ?? "");
+    expect(version?.files).toEqual(MOCK_APP_FILES);
+    expect(version?.version.issues).toBeNull();
+
+    const appWrites = events.filter((e) => e.type === "file.completed" && e.path === "js/app.js");
+    expect(appWrites).toHaveLength(2);
+    expect(appWrites[1]).toMatchObject({ content: MOCK_APP_FILES["js/app.js"] });
+    // Tokens of both rounds are counted.
+    expect(alex?.meta?.tokensOut).toBeGreaterThan(completed(events, "mike")?.meta?.tokensOut ?? 0);
+  });
+
+  it("the repair gets only the failing file, the entry file and the issues", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": GOOD_INDEX, "js/app.js": BAD_APP, "notes.md": "# notes" }) },
+        { text: alexReply({ "js/app.js": GOOD_APP }, { summary: "修好了。" }) },
+      ],
+    });
+    const { outcome, repo } = await run({ llm });
+    const repair = llm.calls[2];
+    expect(repair.purpose).toBe("repair");
+    expect(repair.prompt).toContain("## 需要修复的问题\n- js/app.js:1 语法错误");
+    expect(repair.prompt).toContain('<file path="js/app.js">');
+    expect(repair.prompt).toContain('<file path="index.html">');
+    expect(repair.prompt).not.toContain('<file path="notes.md">');
+    expect(repair.prompt).not.toContain("最近的对话");
+    // The version keeps the first round's summary: it describes the app.
+    expect(repo.versions.get(outcome.versionId ?? "")?.version.summary).toBe("写好了。");
+  });
+
+  it("still creates the version when the repair does not help, and records what is left", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": GOOD_INDEX, "js/app.js": BAD_APP }) },
+        { text: alexReply({ "js/app.js": BAD_APP }) },
+      ],
+    });
+    const { repo, events, outcome } = await run({ llm });
+    expect(outcome.status).toBe("succeeded");
+    expect(llm.calls).toHaveLength(3);
+
+    const version = repo.versions.get(outcome.versionId ?? "");
+    expect(version?.version.issues).toHaveLength(1);
+    expect(version?.version.issues?.[0]).toMatchObject({ kind: "syntax", file: "js/app.js" });
+    const alex = completed(events, "alex");
+    expect(alex?.data).toMatchObject({ type: "code", issues: [{ kind: "syntax" }] });
+    expect(alex?.steps?.at(-1)).toMatchObject({ kind: "check", status: "error", detail: "仍有 1 个问题" });
+  });
+
+  it("keeps the first round when the repair call itself fails", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": GOOD_INDEX, "js/app.js": BAD_APP }) },
+        { text: "", fail: new LlmError("模型服务繁忙，请稍后再试。", { retryable: true }) },
+      ],
+    });
+    const { repo, events, outcome } = await run({ llm });
+    expect(outcome.status).toBe("succeeded");
+    expect(repo.versions.get(outcome.versionId ?? "")?.version.issues).toHaveLength(1);
+    expect(stepsOf(completed(events, "alex")).slice(-2)).toEqual([
+      { kind: "check", status: "error" },
+      { kind: "fix", status: "error" },
+    ]);
+  });
+
+  it("keeps the first round when the timeout hits during the repair", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": GOOD_INDEX, "js/app.js": BAD_APP }) },
+        { text: alexReply({ "js/app.js": GOOD_APP }) },
+      ],
+    });
+    const { repo, outcome, events } = await run({
+      llm,
+      onEvent: (event, controller) => {
+        if (event.type === "agent.step" && event.step.kind === "fix" && event.step.status === "running") {
+          controller.abort(timeoutReason());
+        }
+      },
+    });
+    expect(outcome.status).toBe("succeeded");
+    expect(repo.versions.get(outcome.versionId ?? "")?.files["js/app.js"]).toBe(BAD_APP);
+    expect(repo.runs.get(RUN_ID)?.status).toBe("succeeded");
+    expect(events.at(-1)?.type).toBe("run.completed");
+  });
+
+  it("skips the repair when too little time is left", async () => {
+    const llm = scriptedLlm({ alex: [{ text: alexReply({ "index.html": GOOD_INDEX, "js/app.js": BAD_APP }) }] });
+    const { outcome, events, repo } = await run({ llm, deadlineIn: 60_000 });
+    expect(outcome.status).toBe("succeeded");
+    expect(llm.calls).toHaveLength(2);
+    expect(repo.versions.get(outcome.versionId ?? "")?.version.issues).toHaveLength(1);
+    expect(completed(events, "alex")?.steps?.at(-1)?.detail).toContain("剩余时间不够修复");
+  });
+
+  it("a truncated index.html is caught although it has no JS to parse, and gets repaired", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: '开始写。\n<file path="index.html">\n<!doctype html>\n<html><body><p>未完', finishReason: "length" },
+        { text: alexReply({ "index.html": "<!doctype html>\n<html><body><p>完整</p></body></html>" }) },
+      ],
+    });
+    const { repo, outcome, events } = await run({ llm });
+    expect(llm.calls[2].prompt).toContain("- index.html index.html 没有写完（输出被截断）");
+    expect(outcome.status).toBe("succeeded");
+    const version = repo.versions.get(outcome.versionId ?? "");
+    expect(version?.files["index.html"]).toContain("完整");
+    expect(version?.version.issues).toBeNull();
+    expect(stepsOf(completed(events, "alex"))[0]).toEqual({ kind: "write_file", status: "error" });
+  });
+
+  it("a reply cut off between files, without a summary, is treated as incomplete", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": "<!doctype html><p>ok</p>" }, { summary: null }), finishReason: "length" },
+        { text: alexReply({ "styles.css": "p{}" }) },
+      ],
+    });
+    await run({ llm });
+    expect(llm.calls).toHaveLength(3);
+    expect(llm.calls[2].prompt).toContain("输出达到长度上限");
+  });
+
+  it("drops a file with an invalid path, reports it, and lets the repair supply it", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": GOOD_INDEX, "../js/app.js": GOOD_APP }) },
+        { text: alexReply({ "js/app.js": GOOD_APP }) },
+      ],
+    });
+    const { repo, events, outcome } = await run({ llm });
+    expect(llm.calls[2].prompt).toContain("文件路径不合法");
+    expect(llm.calls[2].prompt).toContain("引用的文件不存在：js/app.js");
+    // Nothing of the rejected file reaches the client.
+    expect(events.some((e) => (e.type === "file.delta" || e.type === "file.completed") && e.path.includes(".."))).toBe(false);
+    expect(repo.versions.get(outcome.versionId ?? "")?.files).toEqual(GOOD_FILES);
+    expect(repo.versions.get(outcome.versionId ?? "")?.version.issues).toBeNull();
+    expect(stepsOf(completed(events, "alex"))[1]).toEqual({ kind: "write_file", status: "error" });
+  });
+
+  it("applies deletes", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        {
+          text:
+            alexReply({ "index.html": "<!doctype html><p>x</p>", "old.js": "var a = 1;" }, { summary: null }) +
+            '\n<delete path="old.js" />\n<summary>删掉了旧文件。</summary>',
+        },
+      ],
+    });
+    const { repo, events, outcome } = await run({ llm });
+    expect(Object.keys(repo.versions.get(outcome.versionId ?? "")?.files ?? {})).toEqual(["index.html"]);
+    expect(events).toContainEqual({ type: "file.deleted", path: "old.js" });
+    expect(repo.projects.get("project-1")?.plan?.files.map((f) => f.path)).toEqual(["index.html"]);
+  });
+});
+
+describe("executeRun: failures", () => {
+  it("fails at once, without a repair, when Alex writes no file", async () => {
+    const llm = scriptedLlm({ alex: [{ text: "我觉得这个需求还需要再讨论一下。" }] });
+    const { repo, events, outcome } = await run({ llm });
+
+    expect(llm.calls).toHaveLength(2);
+    expect(outcome).toMatchObject({ status: "failed", error: { code: "llm_error", retryable: true } });
+    expect(events.at(-1)).toMatchObject({ type: "run.failed", runId: RUN_ID });
+    expect(repo.versions.size).toBe(0);
+    expect(completed(events, "alex")).toBeUndefined();
+
+    const stored = await repo.listMessages("project-1");
+    expect(stored.map((m) => m.kind)).toEqual(["text", "plan", "error"]);
+    expect(stored[2]).toMatchObject({
+      role: "system",
+      data: { type: "error", code: "llm_error", retryable: true, request: { trigger: "message", message: "做一个记账本" } },
+    });
+    expect(events.at(-2)).toEqual({ type: "message.created", message: stored[2] });
+    expect(repo.runs.get(RUN_ID)).toMatchObject({ status: "failed", tokensIn: MIKE_USAGE.tokensIn + ALEX_USAGE.tokensIn });
+  });
+
+  it("fails when the result still breaks the file limits after the repair", async () => {
+    const tooMany: Record<string, string> = { "index.html": "<!doctype html><p>x</p>" };
+    for (let i = 0; i < MAX_FILES; i++) tooMany[`notes-${i}.md`] = "x";
+    const llm = scriptedLlm({
+      alex: [{ text: alexReply(tooMany) }, { text: alexReply({ "notes-0.md": "y" }) }],
+    });
+    const { repo, outcome } = await run({ llm });
+    expect(outcome.status).toBe("failed");
+    expect(outcome.error?.code).toBe("llm_error");
+    expect(outcome.error?.message).toContain("超出了运行时限制");
+    expect(outcome.error?.message).toContain(`超过上限 ${MAX_FILES} 个`);
+    expect(repo.versions.size).toBe(0);
+  });
+
+  it("reports a model error in Alex's stream and keeps Mike's message", async () => {
+    const llm = scriptedLlm({
+      alex: [{ text: '<file path="index.html">\n<p>半截', fail: new LlmError("模型服务鉴权失败，请联系站点维护者。", { retryable: false, status: 401 }) }],
+    });
+    const { repo, events, outcome } = await run({ llm });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      error: { code: "llm_error", message: "模型服务鉴权失败，请联系站点维护者。", retryable: false },
+    });
+    expect((await repo.listMessages("project-1")).map((m) => m.kind)).toEqual(["text", "plan", "error"]);
+    expect(completed(events, "mike")).toBeDefined();
+    expect(repo.runs.get(RUN_ID)?.error).toContain("llm_error");
+    // Mike's tokens are counted even though the run failed.
+    expect(repo.runs.get(RUN_ID)?.tokensIn).toBe(MIKE_USAGE.tokensIn);
+  });
+
+  it("reports a model error from Mike", async () => {
+    const llm = scriptedLlm({ mike: new LlmError("模型服务繁忙，请稍后再试。", { retryable: true, status: 429 }) });
+    const { repo, events, outcome } = await run({ llm });
+    expect(outcome.error).toEqual({ code: "llm_error", message: "模型服务繁忙，请稍后再试。", retryable: true });
+    expect(types(events).slice(-2)).toEqual(["message.created", "run.failed"]);
+    expect((await repo.listMessages("project-1")).map((m) => m.kind)).toEqual(["text", "error"]);
+  });
+
+  it("hides the details of an unexpected error", async () => {
+    const repo = new FakeRepo();
+    repo.failOn("updateProject", new Error("connect to postgres://user:secret@host/db failed"));
+    const { outcome } = await run({ llm: instantMock(), repo });
+    expect(outcome.error).toEqual({ code: "internal", message: "服务器出错了，请重试。", retryable: true });
+  });
+
+  it("times out as a failure that can be retried", async () => {
+    const { repo, events, outcome } = await run({
+      llm: instantMock(),
+      onEvent: (event, controller) => {
+        if (event.type === "file.delta") controller.abort(timeoutReason());
+      },
+    });
+    expect(outcome).toMatchObject({ status: "failed", error: { code: "timeout", retryable: true } });
+    expect(events.at(-1)).toMatchObject({ type: "run.failed", error: { code: "timeout" } });
+    expect(repo.versions.size).toBe(0);
+    expect(repo.runs.get(RUN_ID)?.status).toBe("failed");
+  });
+
+  it("still ends with a terminal event when the final status cannot be stored", async () => {
+    const repo = new FakeRepo();
+    repo.failOn("finishRun");
+    const llm = scriptedLlm({ alex: [{ text: "没有文件" }] });
+    const { events, outcome } = await run({ llm, repo });
+    expect(outcome.status).toBe("failed");
+    expect(events.at(-1)).toMatchObject({ type: "run.failed", error: { code: "llm_error" } });
+  });
+});
+
+describe("executeRun: stopping", () => {
+  async function expectStopped(harness: Harness, keptKinds: string[]) {
+    const { repo, events, outcome } = harness;
+    expect(outcome.status).toBe("cancelled");
+    expect(repo.versions.size).toBe(0);
+    expect(repo.projects.get("project-1")?.currentVersionId).toBeNull();
+    expect(repo.runs.get(RUN_ID)).toMatchObject({ status: "cancelled", versionId: null });
+    expect(types(events)).not.toContain("version.created");
+    expect(types(events).slice(-2)).toEqual(["message.created", "run.cancelled"]);
+
+    const stored = await repo.listMessages("project-1");
+    expect(stored.map((m) => m.kind)).toEqual([...keptKinds, "text"]);
+    expect(stored.at(-1)).toMatchObject({
+      role: "system",
+      content: STOPPED_TEXT,
+      data: { type: "notice", notice: "cancelled" },
+    });
+
+    // The project is free again.
+    const again = await repo.startRun({
+      runId: "run-2",
+      projectId: "project-1",
+      ownerId: "owner-1",
+      ipHash: "hash",
+      trigger: "message",
+      userMessage: null,
+      now: new Date(Date.parse("2026-06-01T08:01:00.000Z")),
+    });
+    expect(again.ok).toBe(true);
+  }
+
+  it("while Alex is writing: no version, Mike's message stays, Alex's is dropped", async () => {
+    const harness = await run({
+      llm: instantMock(),
+      onEvent: (event, controller) => {
+        if (event.type === "file.completed" && event.path === "styles.css") controller.abort();
+      },
+    });
+    await expectStopped(harness, ["text", "plan"]);
+    expect(completed(harness.events, "alex")).toBeUndefined();
+    expect(completed(harness.events, "mike")).toBeDefined();
+    // The plan Mike stored before the stop is kept.
+    expect(harness.repo.projects.get("project-1")?.title).toBe("记账本");
+    expect(harness.repo.runs.get(RUN_ID)?.tokensIn).toBeGreaterThan(0);
+  });
+
+  it("while Mike is thinking: only the user's message stays", async () => {
+    const harness = await run({
+      llm: createMockLlm({ chunkDelayMs: null, planDelayMs: 60_000 }),
+      onEvent: (event, controller) => {
+        if (event.type === "agent.started" && event.agent === "mike") {
+          setTimeout(() => controller.abort(), 0);
+        }
+      },
+    });
+    await expectStopped(harness, ["text"]);
+    expect(completed(harness.events, "mike")).toBeUndefined();
+  });
+
+  it("between Mike and Alex: Alex never starts", async () => {
+    const llm = scriptedLlm({ alex: [{ text: alexReply(GOOD_FILES) }] });
+    const harness = await run({
+      llm,
+      onEvent: (event, controller) => {
+        if (event.type === "agent.completed" && event.message.agent === "mike") controller.abort();
+      },
+    });
+    await expectStopped(harness, ["text", "plan"]);
+    expect(llm.calls).toHaveLength(1);
+    expect(harness.events.some((e) => e.type === "agent.started" && e.agent === "alex")).toBe(false);
+  });
+
+  it("during the repair: nothing of the run is kept", async () => {
+    const llm = scriptedLlm({
+      alex: [
+        { text: alexReply({ "index.html": GOOD_INDEX, "js/app.js": BAD_APP }) },
+        { text: alexReply({ "js/app.js": GOOD_APP }) },
+      ],
+    });
+    const harness = await run({
+      llm,
+      onEvent: (event, controller) => {
+        if (event.type === "agent.step" && event.step.kind === "fix") controller.abort();
+      },
+    });
+    await expectStopped(harness, ["text", "plan"]);
+  });
+
+  it("after the self-check, before saving: still stops", async () => {
+    const harness = await run({
+      llm: instantMock(),
+      onEvent: (event, controller) => {
+        if (event.type === "agent.step" && event.step.kind === "check" && event.step.status === "done") {
+          controller.abort();
+        }
+      },
+    });
+    await expectStopped(harness, ["text", "plan"]);
+    expect(harness.repo.calls).not.toContain("commitVersion");
+  });
+
+  it("once the version is being saved, a stop no longer undoes it", async () => {
+    const controller = new AbortController();
+    class StopDuringCommit extends FakeRepo {
+      override async nextVersionNumber(projectId: string): Promise<number> {
+        controller.abort();
+        return super.nextVersionNumber(projectId);
+      }
+    }
+    const repo = new StopDuringCommit();
+    const { outcome, events } = await run({ llm: instantMock(), repo, controller });
+    expect(outcome.status).toBe("succeeded");
+    expect(repo.versions.size).toBe(1);
+    expect(repo.runs.get(RUN_ID)?.status).toBe("succeeded");
+    expect(events.at(-1)?.type).toBe("run.completed");
+    expect((await repo.listMessages("project-1")).map((m) => m.kind)).toEqual(["text", "plan", "code", "version"]);
+  });
+
+  it("a signal that is already aborted stops before any model call", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const llm = scriptedLlm();
+    const harness = await run({ llm, controller });
+    await expectStopped(harness, ["text"]);
+    expect(llm.calls).toHaveLength(0);
+  });
+});
+
+describe("executeRun: context from earlier turns", () => {
+  it("summarises finished turns for Mike and leaves the current message out of them", async () => {
+    const repo = new FakeRepo();
+    const project = repo.seedProject();
+    await run({ llm: instantMock(), repo, project, message: "做一个记账本", runId: "run-a" });
+
+    const current = (await repo.getProjectForOwner(project.id, "owner-1")) as ProjectDTO;
+    const llm = scriptedLlm({ mike: { intent: "question", reply: "存在本地。" } });
+    await run({ llm, repo, project: current, message: "数据存在哪里？", runId: "run-b" });
+
+    const prompt = llm.calls[0].prompt;
+    expect(prompt).toContain("## 最近的对话\n1. 用户：做一个记账本\n   结果：完成了记账本的第一个版本");
+    expect(prompt.match(/数据存在哪里？/g)).toHaveLength(1);
+    expect(prompt).toContain("当前是 v1");
+    expect(prompt).toContain("- js/store.js（");
+  });
+});
