@@ -114,6 +114,13 @@ describe("settleIntent", () => {
     expect(settleIntent(decision({ intent: "edit" }), context).intent).toBe("edit");
     expect(settleIntent(decision({ intent: "question" }), context).intent).toBe("question");
   });
+
+  it("an edit without a brief takes the user's words; a question keeps its empty brief", () => {
+    const context = { hasVersion: true, userMessage: "把主色换成绿色" };
+    expect(settleIntent(decision({ intent: "edit", brief: "" }), context).brief).toBe("把主色换成绿色");
+    expect(settleIntent(decision({ intent: "edit", brief: "改颜色" }), context).brief).toBe("改颜色");
+    expect(settleIntent(decision({ intent: "question", brief: "" }), context).brief).toBe("");
+  });
 });
 
 describe("schemas", () => {

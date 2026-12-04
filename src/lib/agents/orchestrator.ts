@@ -1,12 +1,14 @@
 import "server-only";
 
 import { evaluate, runAlexRound, truncatedIssue, type AlexRound } from "@/lib/agents/alex";
+import { fixRequestText } from "@/lib/agents/fix-request";
 import { normalizeDecision, settleIntent } from "@/lib/agents/mike";
 import { mergePlan } from "@/lib/agents/plan";
 import {
   mikeOutputLenientSchema,
   mikeOutputSchema,
   type MikeDecision,
+  type ProjectPlan,
   type RunRequest,
 } from "@/lib/agents/schemas";
 import { AgentTurn, type TurnIo } from "@/lib/agents/turn";
@@ -15,6 +17,7 @@ import {
   buildMikeContext,
   buildRepairContext,
   recentTurns,
+  type LlmPrompt,
   type RecentTurn,
 } from "@/lib/context/builder";
 import type { FinalRunStatus, NewMessage, Repo } from "@/lib/db/repo";
@@ -43,8 +46,15 @@ import type {
 export const MIN_REPAIR_BUDGET_MS = 90_000;
 
 export const STOPPED_TEXT = "已停止";
-const EDIT_UNAVAILABLE_TEXT = "（修改已有应用的能力将在下一步开放，这一次没有改动代码。）";
-const DEFAULT_SUMMARY = "生成了应用的第一个版本。";
+export const NO_VERSION_TO_FIX_TEXT = "还没有可以修复的版本。";
+
+/** For a reply without a `<summary>`. */
+const DEFAULT_SUMMARY: Record<VersionSource, string> = {
+  generate: "生成了应用的第一个版本。",
+  edit: "按要求修改了应用。",
+  fix: "修复了运行中的问题。",
+  restore: "恢复了旧版本。",
+};
 
 export type RunDeps = {
   llm: Llm;
@@ -220,7 +230,15 @@ async function loadProjectState(state: RunState): Promise<Loaded> {
 // Mike
 // ---------------------------------------------------------------------------
 
-type MikeResult = { decision: MikeDecision; project: ProjectDTO };
+type MikeResult = {
+  decision: MikeDecision;
+  project: ProjectDTO;
+  /**
+   * The plan Alex works to. For an edit it holds the new requirements, but it
+   * is only stored together with the version: a failed edit adds nothing.
+   */
+  plan: ProjectPlan | null;
+};
 
 async function runMike(state: RunState, loaded: Loaded, userMessage: string): Promise<MikeResult> {
   const { llm, repo, emit, signal } = state.deps;
@@ -256,6 +274,7 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
   turn.say(decision.reply);
 
   let message: NewMessage;
+  let plan = project.plan;
   if (decision.intent === "create") {
     const title = decision.title ?? project.title;
     const icon = decision.icon ?? project.icon;
@@ -287,14 +306,15 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
         brief: decision.brief,
       },
     });
+    plan = project.plan;
   } else {
-    // TODO(step-4): hand an edit over to Alex instead of stopping here.
-    if (decision.intent === "edit") turn.say(EDIT_UNAVAILABLE_TEXT);
+    // An edit or a question: Mike's reply is all the message has.
+    if (decision.intent === "edit") plan = mergePlan(project.plan, decision, null);
     message = state.agentMessage(turn, { kind: "text", content: turn.content, data: null });
   }
 
   emit({ type: "agent.completed", message: await repo.insertMessage(message) });
-  return { decision, project };
+  return { decision, project, plan };
 }
 
 // ---------------------------------------------------------------------------
@@ -303,8 +323,18 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
 
 type AlexInput = {
   project: ProjectDTO;
-  loaded: Loaded;
-  decision: MikeDecision;
+  /** The plan the version is built to; stored with it, its files synced. */
+  plan: ProjectPlan | null;
+  /** The current version's files, which Alex's changes apply to. */
+  files: FileMap;
+  /** What the first round is asked to do: write (create, edit) or fix. */
+  first: {
+    purpose: "write" | "repair";
+    context: LlmPrompt;
+    /** For a fix: the label of a step that lasts as long as the round. */
+    fixStep?: string;
+  };
+  /** The user's words this turn; the mock reads its keywords from here. */
   userMessage: string;
   source: VersionSource;
 };
@@ -315,27 +345,18 @@ function describeCount(errors: readonly Issue[]): string {
 
 async function runAlex(state: RunState, input: AlexInput): Promise<string> {
   const { llm, repo, emit, signal, deadline } = state.deps;
-  const { project, loaded, decision, userMessage } = input;
+  const { project, plan, files: base, userMessage } = input;
   const turn = state.newTurn("alex");
   const roundDeps = { llm, turn, emit, signal };
 
   {
-    // Round 1: write.
+    // Round 1: write the files, or fix the issues the user sent.
+    const requested = input.first.fixStep ? turn.step("fix", input.first.fixStep) : null;
     const first = await runAlexRound(
-      {
-        purpose: "write",
-        userMessage,
-        context: buildAlexContext({
-          plan: project.plan,
-          files: loaded.files,
-          turns: loaded.turns,
-          brief: decision.brief,
-          userMessage,
-          targetFiles: decision.targetFiles,
-        }),
-      },
+      { purpose: input.first.purpose, userMessage, context: input.first.context },
       roundDeps,
     );
+    if (requested) turn.finish(requested, "done");
     if (first.changes.length === 0) {
       throw new RunError("llm_error", "Alex 没有产出任何文件，请重试，或者换一种说法描述需求。", true);
     }
@@ -348,7 +369,7 @@ async function runAlex(state: RunState, input: AlexInput): Promise<string> {
     const truncated = new Set(first.truncated);
     let changes = first.changes;
     const checking = turn.step("check", "自检：语法与文件引用");
-    let result = evaluate(loaded.files, changes, outputIssues(first, truncated));
+    let result = evaluate(base, changes, outputIssues(first, truncated));
 
     if (result.errors.length === 0) {
       turn.finish(checking, "done", "没有发现问题");
@@ -368,7 +389,7 @@ async function runAlex(state: RunState, input: AlexInput): Promise<string> {
               purpose: "repair",
               userMessage,
               context: buildRepairContext({
-                plan: project.plan,
+                plan,
                 files: result.files,
                 issues: result.errors,
               }),
@@ -389,7 +410,7 @@ async function runAlex(state: RunState, input: AlexInput): Promise<string> {
           changes = [...changes, ...second.changes];
 
           const rechecking = turn.step("check", "再次自检");
-          result = evaluate(loaded.files, changes, outputIssues(second, truncated));
+          result = evaluate(base, changes, outputIssues(second, truncated));
           if (result.errors.length === 0) turn.finish(rechecking, "done", "没有发现问题");
           else turn.finish(rechecking, "error", `仍有 ${result.errors.length} 个问题`);
         }
@@ -403,7 +424,7 @@ async function runAlex(state: RunState, input: AlexInput): Promise<string> {
     // Stopping is honoured up to here; from here on the run finishes whatever
     // happens to the signal.
     state.beginCommit();
-    const summary = first.summary ?? DEFAULT_SUMMARY;
+    const summary = first.summary ?? DEFAULT_SUMMARY[input.source];
     const issues = result.errors;
     const versionId = state.newId();
     const number = await repo.nextVersionNumber(project.id);
@@ -430,7 +451,7 @@ async function runAlex(state: RunState, input: AlexInput): Promise<string> {
         issues: issues.length > 0 ? issues : null,
         createdAt: versionCard.createdAt,
       },
-      plan: mergePlan(project.plan, null, Object.keys(result.files)),
+      plan: mergePlan(plan, null, Object.keys(result.files)),
       messages: [alexMessage, versionCard],
       totals: state.totals(),
     });
@@ -460,26 +481,64 @@ async function runAgents(state: RunState): Promise<string | undefined> {
   const { request } = state.input;
   const { repo, signal } = state.deps;
 
-  if (request.trigger === "fix") {
-    // TODO(step-4): skip Mike and build Alex's brief from the issues.
-    throw new RunError("validation_error", "修复运行错误的能力将在下一步开放。", false);
-  }
-  const userMessage = request.message;
-
   signal.throwIfAborted();
   const loaded = await loadProjectState(state);
   signal.throwIfAborted();
 
-  const { decision, project } = await runMike(state, loaded, userMessage);
-  if (decision.intent !== "create") {
-    // A question, or an edit that Step 3 does not carry out: no version.
+  if (request.trigger === "fix") {
+    // A fix skips Mike: the issues are the task (SPEC §5.3, §8.6).
+    if (loaded.versionNumber === null) {
+      throw new RunError("validation_error", NO_VERSION_TO_FIX_TEXT, false);
+    }
+    const { project } = state.input;
+    return runAlex(state, {
+      project,
+      plan: project.plan,
+      files: loaded.files,
+      userMessage: state.input.userMessage?.content ?? fixRequestText(request.issues, request.message),
+      source: "fix",
+      first: {
+        purpose: "repair",
+        fixStep: `修复 ${request.issues.length} 个问题`,
+        context: buildRepairContext({
+          plan: project.plan,
+          files: loaded.files,
+          issues: request.issues,
+          origin: "runtime",
+          userMessage: request.message,
+        }),
+      },
+    });
+  }
+
+  const userMessage = request.message;
+  const { decision, project, plan } = await runMike(state, loaded, userMessage);
+  if (decision.intent === "question") {
+    // Mike's answer is the whole outcome: no version.
     state.beginCommit();
     await repo.finishRun(state.input.runId, { status: "succeeded", ...state.totals() });
     return undefined;
   }
 
   signal.throwIfAborted();
-  return runAlex(state, { project, loaded, decision, userMessage, source: "generate" });
+  return runAlex(state, {
+    project,
+    plan,
+    files: loaded.files,
+    userMessage,
+    source: decision.intent === "create" ? "generate" : "edit",
+    first: {
+      purpose: "write",
+      context: buildAlexContext({
+        plan,
+        files: loaded.files,
+        turns: loaded.turns,
+        brief: decision.brief,
+        userMessage,
+        targetFiles: decision.targetFiles,
+      }),
+    },
+  });
 }
 
 function toErrorInfo(error: unknown, signal: AbortSignal): RunErrorInfo {

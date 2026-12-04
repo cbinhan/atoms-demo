@@ -1,5 +1,6 @@
 import { after } from "next/server";
 
+import { fixRequestText } from "@/lib/agents/fix-request";
 import { executeRun } from "@/lib/agents/orchestrator";
 import { runRequestSchema } from "@/lib/agents/schemas";
 import { jsonError } from "@/lib/api-error";
@@ -51,22 +52,24 @@ export async function POST(request: Request, context: RouteContext<"/api/project
     const ipHash = getIpHash(request);
     const startedAt = Date.now();
     const runId = crypto.randomUUID();
-    const userMessage: NewMessage | null =
-      runRequest.trigger === "message"
-        ? {
-            id: crypto.randomUUID(),
-            projectId: project.id,
-            runId,
-            role: "user",
-            agent: null,
-            kind: "text",
-            content: runRequest.message,
-            data: null,
-            steps: null,
-            meta: null,
-            createdAt: new Date(startedAt),
-          }
-        : null;
+    // A fix request has no typed message; it is shown as one written from
+    // its issues, so the chat says what was asked for.
+    const userMessage: NewMessage = {
+      id: crypto.randomUUID(),
+      projectId: project.id,
+      runId,
+      role: "user",
+      agent: null,
+      kind: "text",
+      content:
+        runRequest.trigger === "message"
+          ? runRequest.message
+          : fixRequestText(runRequest.issues, runRequest.message),
+      data: null,
+      steps: null,
+      meta: null,
+      createdAt: new Date(startedAt),
+    };
 
     // 4 + 5. One running run per project; the run and the user's message are
     // stored together.

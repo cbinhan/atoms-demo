@@ -1,9 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { executeRun, STOPPED_TEXT, type RunOutcome } from "@/lib/agents/orchestrator";
-import type { RunRequest } from "@/lib/agents/schemas";
+import { fixRequestText } from "@/lib/agents/fix-request";
+import {
+  executeRun,
+  NO_VERSION_TO_FIX_TEXT,
+  STOPPED_TEXT,
+  type RunOutcome,
+} from "@/lib/agents/orchestrator";
+import type { ProjectPlan, RunRequest } from "@/lib/agents/schemas";
 import { createMockLlm, MOCK_KEYWORDS } from "@/lib/llm/mock";
-import { MOCK_APP_FILES } from "@/lib/llm/mock-app";
+import { MOCK_APP_FILES, MOCK_APP_JS_RUNTIME_ERROR } from "@/lib/llm/mock-app";
 import { LlmError, type Llm } from "@/lib/llm/types";
 import { MAX_FILES } from "@/lib/runtime/contract";
 import { staticCheck } from "@/lib/runtime/static-check";
@@ -66,22 +72,21 @@ async function launch(options: Options): Promise<Launched> {
     ownerId: "owner-1",
     ipHash: "hash",
     trigger: request.trigger,
-    userMessage:
-      request.trigger === "message"
-        ? {
-            id: `user-${runId}`,
-            projectId: project.id,
-            runId,
-            role: "user",
-            agent: null,
-            kind: "text",
-            content: request.message,
-            data: null,
-            steps: null,
-            meta: null,
-            createdAt: new Date(now()),
-          }
-        : null,
+    // As the route does: a fix request is shown as a message written from its issues.
+    userMessage: {
+      id: `user-${runId}`,
+      projectId: project.id,
+      runId,
+      role: "user",
+      agent: null,
+      kind: "text",
+      content:
+        request.trigger === "message" ? request.message : fixRequestText(request.issues, request.message),
+      data: null,
+      steps: null,
+      meta: null,
+      createdAt: new Date(now()),
+    },
     now: new Date(time),
   });
   if (!started.ok) throw new Error("test setup: project is busy");
@@ -345,30 +350,262 @@ describe("executeRun: question and intent", () => {
     expect(repo.projects.get("project-1")?.plan?.requirements).toHaveLength(1);
   });
 
-  it("a second 'create' on a project with a version is treated as an edit, which is not carried out yet", async () => {
-    const repo = new FakeRepo();
-    const seeded = repo.seedProject({ title: "原来的标题" });
-    repo.seedVersion(seeded.id, GOOD_FILES);
-    const project = (await repo.getProjectForOwner(seeded.id, "owner-1")) as ProjectDTO;
-    const llm = scriptedLlm({ mike: { intent: "create", title: "新标题" } });
+  it("a second 'create' on a project with a version is carried out as an edit", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({
+      mike: { intent: "create", title: "新标题", icon: "🆕" },
+      alex: [{ text: alexReply({ "js/app.js": GREEN_APP }) }],
+    });
 
-    const { events, outcome } = await run({ llm, repo, project, message: "把按钮改成绿色" });
+    const { events, outcome } = await run({ llm, repo, project, message: "把文字改成绿色" });
 
-    expect(outcome).toMatchObject({ status: "succeeded", versionId: undefined });
-    expect(llm.calls).toHaveLength(1);
-    expect(completed(events, "mike")?.content).toContain("下一步开放");
-    expect(repo.projects.get(project.id)?.title).toBe("原来的标题");
-    expect(repo.versions.size).toBe(1);
+    expect(outcome.status).toBe("succeeded");
     expect(llm.calls[0].prompt).toContain("当前是 v1");
+    expect(completed(events, "mike")).toMatchObject({ kind: "text", data: null });
+    expect(events.some((e) => e.type === "project.updated" && e.project.title !== undefined)).toBe(false);
+    expect(repo.projects.get(project.id)).toMatchObject({ title: "原来的标题", icon: null });
+    expect(repo.versions.get(outcome.versionId ?? "")?.version).toMatchObject({ number: 2, source: "edit" });
+  });
+});
+
+/** Text that is green: what the edit tests ask Alex for. */
+const GREEN_APP = 'var out = document.getElementById("out");\nout.textContent = "hi";\nout.style.color = "green";';
+
+const SEED_PLAN: ProjectPlan = {
+  requirements: [
+    { id: "R1", text: "显示一行文字" },
+    { id: "R2", text: "文字居中" },
+  ],
+  files: [
+    { path: "index.html", purpose: "页面" },
+    { path: "js/app.js", purpose: "逻辑" },
+  ],
+};
+
+/** A project that already has v1 and a plan, as after its first generation. */
+async function projectWithVersion(files: Record<string, string> = GOOD_FILES) {
+  const repo = new FakeRepo();
+  const seeded = repo.seedProject({ title: "原来的标题" });
+  repo.seedVersion(seeded.id, files);
+  await repo.updateProject(seeded.id, { plan: SEED_PLAN });
+  const project = (await repo.getProjectForOwner(seeded.id, "owner-1")) as ProjectDTO;
+  return { repo, project };
+}
+
+const EDIT_DECISION = {
+  intent: "edit",
+  reply: "好的，我让 Alex 把文字改成绿色。",
+  brief: "把页面上的文字改成绿色，其他保持不变。",
+  title: null,
+  icon: null,
+  files: null,
+  requirements: ["文字是绿色的", "显示一行文字"],
+  targetFiles: ["js/app.js", "js/missing.js"],
+} as const;
+
+describe("executeRun: edit", () => {
+  it("Mike decides, Alex changes only what is needed, and the result is the next version", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({
+      mike: { ...EDIT_DECISION, requirements: [...EDIT_DECISION.requirements], targetFiles: [...EDIT_DECISION.targetFiles] },
+      alex: [{ text: alexReply({ "js/app.js": GREEN_APP }, { summary: "文字改成了绿色。" }) }],
+    });
+
+    const { events, outcome } = await run({ llm, repo, project, message: "把文字改成绿色" });
+    expect(outcome.status).toBe("succeeded");
+
+    // Mike, then one write by Alex.
+    expect(llm.calls.map((call) => call.purpose)).toEqual(["plan", "write"]);
+    const mike = completed(events, "mike");
+    expect(mike).toMatchObject({ kind: "text", data: null });
+    expect(mike?.content).toContain("绿色");
+
+    // Alex works on the current files, to the merged plan.
+    const alexCall = llm.calls[1];
+    expect(alexCall.prompt).toContain('<file path="index.html">');
+    expect(alexCall.prompt).toContain('<file path="js/app.js">');
+    expect(alexCall.prompt).toContain("R3 文字是绿色的");
+    expect(alexCall.prompt).toContain("可能要改的文件：js/app.js\n");
+    expect(alexCall.prompt).toContain("没有改动的文件不要输出");
+    expect(alexCall.prompt).toContain("Mike 的安排：把页面上的文字改成绿色，其他保持不变。");
+    expect(alexCall.prompt).toContain("用户原话：把文字改成绿色");
+
+    // Only the changed file was written; the others are carried over.
+    const version = repo.versions.get(outcome.versionId ?? "");
+    expect(version?.files).toEqual({ ...GOOD_FILES, "js/app.js": GREEN_APP });
+    expect(version?.version).toMatchObject({ number: 2, source: "edit", summary: "文字改成了绿色。", issues: null });
+    expect(events.filter((e) => e.type === "file.completed").map((e) => e.type === "file.completed" && e.path)).toEqual([
+      "js/app.js",
+    ]);
+
+    const saved = repo.projects.get(project.id);
+    expect(saved?.currentVersionId).toBe(outcome.versionId);
+    expect(saved?.title).toBe("原来的标题");
+    expect(saved?.plan?.requirements).toEqual([...SEED_PLAN.requirements, { id: "R3", text: "文字是绿色的" }]);
+    expect(saved?.plan?.files).toEqual(SEED_PLAN.files);
+
+    const stored = await repo.listMessages(project.id);
+    expect(stored.map((m) => [m.role, m.agent, m.kind])).toEqual([
+      ["user", null, "text"],
+      ["agent", "mike", "text"],
+      ["agent", "alex", "code"],
+      ["system", null, "version"],
+    ]);
+    expect(stored[3].data).toMatchObject({ type: "version", number: 2, source: "edit" });
+    expect(stored[2].data).toMatchObject({ type: "code", versionNumber: 2, summary: "文字改成了绿色。" });
   });
 
-  it("a fix run is refused until Step 4", async () => {
+  it("an edit without a brief hands Alex the user's words", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({
+      mike: { ...EDIT_DECISION, brief: "", requirements: [], targetFiles: null },
+      alex: [{ text: alexReply({ "js/app.js": GREEN_APP }) }],
+    });
+    await run({ llm, repo, project, message: "把文字改成绿色" });
+    expect(llm.calls[1].prompt).toContain("Mike 的安排：把文字改成绿色");
+    expect(llm.calls[1].prompt).not.toContain("可能要改的文件");
+  });
+
+  it("an edit without a summary gets a generic one", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({ mike: { ...EDIT_DECISION, requirements: [], targetFiles: null }, alex: [{ text: alexReply({ "js/app.js": GREEN_APP }, { summary: null }) }] });
+    const { outcome } = await run({ llm, repo, project, message: "把文字改成绿色" });
+    expect(repo.versions.get(outcome.versionId ?? "")?.version.summary).toBe("按要求修改了应用。");
+  });
+
+  it("a failed edit leaves the plan and the current version as they were", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({
+      mike: { ...EDIT_DECISION, requirements: [...EDIT_DECISION.requirements], targetFiles: null },
+      alex: [{ text: alexReply({ "js/app.js": GREEN_APP }), fail: new LlmError("模型服务暂时不可用", { retryable: true }) }],
+    });
+    const { outcome } = await run({ llm, repo, project, message: "把文字改成绿色" });
+
+    expect(outcome.status).toBe("failed");
+    expect(repo.versions.size).toBe(1);
+    expect(repo.projects.get(project.id)?.currentVersionId).toBe(project.currentVersionId);
+    expect(repo.projects.get(project.id)?.plan).toEqual(SEED_PLAN);
+  });
+
+  it("the earlier turns reach Alex as well as Mike", async () => {
+    const { repo, project } = await projectWithVersion();
+    const first = scriptedLlm({
+      mike: { ...EDIT_DECISION, requirements: [], targetFiles: null },
+      alex: [{ text: alexReply({ "js/app.js": GREEN_APP }, { summary: "文字改成了绿色。" }) }],
+    });
+    await run({ llm: first, repo, project, message: "把文字改成绿色", runId: "run-a" });
+
+    const current = (await repo.getProjectForOwner(project.id, "owner-1")) as ProjectDTO;
+    const second = scriptedLlm({
+      mike: { ...EDIT_DECISION, requirements: [], targetFiles: null },
+      alex: [{ text: alexReply({ "js/app.js": GOOD_APP }) }],
+    });
+    const { outcome } = await run({ llm: second, repo, project: current, message: "还是改回去吧", runId: "run-b" });
+
+    expect(second.calls[0].prompt).toContain("当前是 v2");
+    expect(second.calls[1].prompt).toContain("1. 用户：把文字改成绿色\n   结果：文字改成了绿色。");
+    expect(repo.versions.get(outcome.versionId ?? "")?.version.number).toBe(3);
+  });
+});
+
+const RUNTIME_ISSUE = {
+  kind: "runtime",
+  message: "Uncaught TypeError: Cannot read properties of undefined (reading 'track')",
+  file: "js/app.js",
+  line: 2,
+} as const;
+
+describe("executeRun: fix", () => {
+  it("skips Mike, gives Alex the issues with the failing file and the entry file, and stores a fix version", async () => {
+    const { repo, project } = await projectWithVersion({ ...GOOD_FILES, "notes.md": "# notes" });
+    const llm = scriptedLlm({ alex: [{ text: alexReply({ "js/app.js": GOOD_APP }, { summary: "去掉了不存在的调用。" }) }] });
+    const request: RunRequest = { trigger: "fix", issues: [RUNTIME_ISSUE] };
+
+    const { events, outcome } = await run({ llm, repo, project, request });
+    expect(outcome.status).toBe("succeeded");
+
+    // No Mike at all.
+    expect(llm.calls.map((call) => call.purpose)).toEqual(["repair"]);
+    expect(events.some((e) => e.type === "agent.started" && e.agent === "mike")).toBe(false);
+
+    const [fix] = llm.calls;
+    expect(fix.prompt).toContain("预览运行时报出的错误");
+    expect(fix.prompt).toContain(`- js/app.js:2 ${RUNTIME_ISSUE.message}`);
+    expect(fix.prompt).toContain('<file path="js/app.js">');
+    expect(fix.prompt).toContain('<file path="index.html">');
+    expect(fix.prompt).not.toContain('<file path="notes.md">');
+    expect(fix.prompt).not.toContain("最近的对话");
+    expect(fix.userMessage).toBe(fixRequestText([RUNTIME_ISSUE]));
+
+    const alex = completed(events, "alex");
+    expect(stepsOf(alex)).toEqual([
+      { kind: "fix", status: "done" },
+      { kind: "write_file", status: "done" },
+      { kind: "check", status: "done" },
+    ]);
+    expect(alex?.steps?.[0].label).toBe("修复 1 个问题");
+
+    const version = repo.versions.get(outcome.versionId ?? "");
+    expect(version?.version).toMatchObject({ number: 2, source: "fix", summary: "去掉了不存在的调用。" });
+    expect(version?.files["notes.md"]).toBe("# notes");
+    expect(repo.projects.get(project.id)?.plan).toEqual({
+      ...SEED_PLAN,
+      files: [...SEED_PLAN.files, { path: "notes.md", purpose: "" }],
+    });
+
+    const stored = await repo.listMessages(project.id);
+    expect(stored.map((m) => [m.role, m.agent, m.kind])).toEqual([
+      ["user", null, "text"],
+      ["agent", "alex", "code"],
+      ["system", null, "version"],
+    ]);
+    expect(stored[0].content).toBe(`请修复以下 1 个问题：\n- js/app.js:2 ${RUNTIME_ISSUE.message}`);
+    expect(stored[2].data).toMatchObject({ type: "version", source: "fix" });
+  });
+
+  it("with the mock, a version broken by [mock:runtime-error] comes back working", async () => {
+    const { repo, project } = await projectWithVersion({ ...MOCK_APP_FILES, "js/app.js": MOCK_APP_JS_RUNTIME_ERROR });
+    const { outcome } = await run({
+      llm: instantMock(),
+      repo,
+      project,
+      request: { trigger: "fix", issues: [{ ...RUNTIME_ISSUE, line: 5 }] },
+    });
+    expect(outcome.status).toBe("succeeded");
+    expect(repo.versions.get(outcome.versionId ?? "")?.files).toEqual(MOCK_APP_FILES);
+  });
+
+  it("a user's note travels with the issues", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({ alex: [{ text: alexReply({ "js/app.js": GOOD_APP }) }] });
+    await run({ llm, repo, project, request: { trigger: "fix", issues: [RUNTIME_ISSUE], message: "点按钮也会报错" } });
+    expect(llm.calls[0].prompt).toContain("用户补充：点按钮也会报错");
+    expect((await repo.listMessages(project.id))[0].content.split("\n")[0]).toBe("点按钮也会报错");
+  });
+
+  it("a failed fix can be retried with the same request", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({ alex: [{ text: "", fail: new LlmError("模型服务暂时不可用", { retryable: true }) }] });
+    const request: RunRequest = { trigger: "fix", issues: [RUNTIME_ISSUE] };
+    const { events, outcome } = await run({ llm, repo, project, request });
+
+    expect(outcome.status).toBe("failed");
+    const card = events.filter((e) => e.type === "message.created").at(-1);
+    expect(card?.message).toMatchObject({ kind: "error", data: { type: "error", retryable: true, request } });
+  });
+
+  it("a fix on a project without a version fails without calling a model", async () => {
+    const llm = scriptedLlm();
     const { events, outcome, repo } = await run({
-      llm: scriptedLlm(),
+      llm,
       request: { trigger: "fix", issues: [{ kind: "runtime", message: "boom" }] },
     });
     expect(outcome.status).toBe("failed");
-    expect(events.at(-1)).toMatchObject({ type: "run.failed", error: { code: "validation_error", retryable: false } });
+    expect(llm.calls).toHaveLength(0);
+    expect(events.at(-1)).toMatchObject({
+      type: "run.failed",
+      error: { code: "validation_error", message: NO_VERSION_TO_FIX_TEXT, retryable: false },
+    });
     expect(repo.runs.get(RUN_ID)?.status).toBe("failed");
   });
 });
@@ -426,7 +663,7 @@ describe("executeRun: self-check and repair", () => {
     const { outcome, repo } = await run({ llm });
     const repair = llm.calls[2];
     expect(repair.purpose).toBe("repair");
-    expect(repair.prompt).toContain("## 需要修复的问题\n- js/app.js:1 语法错误");
+    expect(repair.prompt).toContain("## 需要修复的问题（自检发现）\n- js/app.js:1 语法错误");
     expect(repair.prompt).toContain('<file path="js/app.js">');
     expect(repair.prompt).toContain('<file path="index.html">');
     expect(repair.prompt).not.toContain('<file path="notes.md">');

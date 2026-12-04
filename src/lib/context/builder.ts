@@ -252,11 +252,17 @@ export function buildAlexContext(input: AlexContextInput): LlmPrompt {
   if (input.turns.length > 0) sections.push(section("最近的对话", formatTurns(input.turns)));
 
   const task = [`Mike 的安排：${input.brief}`, `用户原话：${input.userMessage}`];
-  task.push(
-    isNewProject
-      ? "这是一个新项目，请输出全部文件。"
-      : "请在现有文件的基础上修改，只输出需要改动的文件，每个文件给出完整内容。",
-  );
+  if (isNewProject) {
+    task.push("这是一个新项目，请输出全部文件。");
+  } else {
+    const targets = (input.targetFiles ?? []).filter((path) =>
+      Object.prototype.hasOwnProperty.call(input.files, path),
+    );
+    if (targets.length > 0) task.push(`可能要改的文件：${targets.join("、")}`);
+    task.push(
+      "请在现有文件的基础上修改：只输出需要改动的文件，每个文件给出完整内容；没有改动的文件不要输出，它们会原样保留；要删除文件用 <delete>。保留需求清单里已有的功能。",
+    );
+  }
   sections.push(section("本轮任务", task.join("\n")));
 
   return { system: ALEX_SYSTEM_PROMPT, prompt: sections.join("\n\n") };
@@ -264,10 +270,22 @@ export function buildAlexContext(input: AlexContextInput): LlmPrompt {
 
 export type RepairContextInput = {
   plan: ProjectPlan | null;
-  /** The project as Alex left it, including the files that have problems. */
+  /** The project as it is, including the files that have problems. */
   files: FileMap;
   issues: readonly Issue[];
+  /**
+   * Where the issues come from: Alex's self-check within a run (the default),
+   * or the preview, for a fix run the user asked for (SPEC §8.6).
+   */
+  origin?: "check" | "runtime";
+  /** Anything the user added to a fix request. */
+  userMessage?: string;
 };
+
+const ISSUE_HEADINGS = {
+  check: "需要修复的问题（自检发现）",
+  runtime: "需要修复的问题（预览运行时报出的错误，或者用户要求修复的遗留问题）",
+} as const;
 
 /** Context for a repair: only the files with problems plus the entry file. */
 export function buildRepairContext(input: RepairContextInput): LlmPrompt {
@@ -292,13 +310,15 @@ export function buildRepairContext(input: RepairContextInput): LlmPrompt {
     section("文件清单", formatManifest(input.files)),
   ];
   if (bodies.length > 0) sections.push(section("相关文件全文", formatBodies(input.files, bodies)));
-  sections.push(section("需要修复的问题", input.issues.map(formatIssue).join("\n")));
   sections.push(
-    section(
-      "本轮任务",
-      "修复上面列出的问题。只输出需要修改的文件，每个文件给出完整内容；缺少的文件要补上。最后用 <summary> 说明改了什么。",
-    ),
+    section(ISSUE_HEADINGS[input.origin ?? "check"], input.issues.map(formatIssue).join("\n")),
   );
+  const task = [
+    "修复上面列出的问题。只输出需要修改的文件，每个文件给出完整内容；缺少的文件要补上。最后用 <summary> 说明改了什么。",
+  ];
+  const note = input.userMessage?.trim();
+  if (note) task.push(`用户补充：${note}`);
+  sections.push(section("本轮任务", task.join("\n")));
 
   return { system: ALEX_SYSTEM_PROMPT, prompt: sections.join("\n\n") };
 }

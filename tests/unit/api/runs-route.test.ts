@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STOPPED_TEXT } from "@/lib/agents/orchestrator";
 import { createMockLlm } from "@/lib/llm/mock";
+import { MOCK_APP_FILES, MOCK_APP_JS_RUNTIME_ERROR } from "@/lib/llm/mock-app";
 import type { Llm } from "@/lib/llm/types";
 
 import { FakeRepo } from "../../helpers/fake-repo";
@@ -213,6 +214,35 @@ describe("POST /api/projects/[id]/runs", () => {
     expect(repo.versions.size).toBe(1);
     expect((await repo.listMessages(PROJECT_ID)).map((m) => m.kind)).toEqual(["text", "plan", "code", "version"]);
     await response.body?.cancel();
+  });
+
+  it("a fix request is stored as a user message written from its issues and ends in a fix version", async () => {
+    env.llm = createMockLlm({ chunkDelayMs: null, planDelayMs: 0 });
+    repo.seedVersion(PROJECT_ID, { ...MOCK_APP_FILES, "js/app.js": MOCK_APP_JS_RUNTIME_ERROR });
+    const issues = [{ kind: "runtime", message: "App.analytics is undefined", file: "js/app.js", line: 5 }];
+
+    const response = await post({ trigger: "fix", issues });
+    expect(response.status).toBe(200);
+    await env.afterTasks[0];
+
+    expect(onlyRun()).toMatchObject({ status: "succeeded", trigger: "fix" });
+    const stored = await repo.listMessages(PROJECT_ID);
+    expect(stored.map((m) => [m.role, m.kind])).toEqual([
+      ["user", "text"],
+      ["agent", "code"],
+      ["system", "version"],
+    ]);
+    expect(stored[0].content).toBe("请修复以下 1 个问题：\n- js/app.js:5 App.analytics is undefined");
+    const current = repo.projects.get(PROJECT_ID)?.currentVersionId ?? "";
+    expect(repo.versions.get(current)?.version.source).toBe("fix");
+    expect(repo.versions.get(current)?.files).toEqual(MOCK_APP_FILES);
+    await response.body?.cancel();
+  });
+
+  it("refuses a fix request without issues", async () => {
+    const response = await post({ trigger: "fix", issues: [] });
+    expect(response.status).toBe(400);
+    expect(repo.runs.size).toBe(0);
   });
 
   it("refuses a second run while one is running, with 409 busy, and stores nothing for it", async () => {

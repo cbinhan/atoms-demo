@@ -224,6 +224,49 @@ describe("buildAlexContext", () => {
     expect(context.prompt).toContain('<file path="styles.css">');
     expect(context.prompt).toContain("结果：完成了 v1");
     expect(context.prompt).toContain("只输出需要改动的文件");
+    expect(context.prompt).toContain("没有改动的文件不要输出");
+    expect(context.prompt).toContain("可能要改的文件：styles.css");
+  });
+
+  it("lists only target files that exist", () => {
+    const context = buildAlexContext({
+      plan,
+      files,
+      turns: [],
+      brief: "b",
+      userMessage: "u",
+      targetFiles: ["js/gone.js"],
+    });
+    expect(context.prompt).not.toContain("可能要改的文件");
+  });
+
+  it("over budget: the target files, the entry file and what it loads, the rest by name only", () => {
+    const project = {
+      "index.html": '<!doctype html>\n<link rel="stylesheet" href="styles.css">\n<script src="js/a.js"></script>\n<script src="js/target.js"></script>\n',
+      "styles.css": "body { color: teal; }\n",
+      // 20k, 10k and 20k estimated tokens: all three do not fit in 40k.
+      "js/target.js": `/* TARGET */${"t".repeat(60_000)}`,
+      "js/a.js": `/* A */${"a".repeat(30_000)}`,
+      "js/other.js": `/* OTHER */${"o".repeat(60_000)}`,
+    };
+    const context = buildAlexContext({
+      plan,
+      files: project,
+      turns: [],
+      brief: "改一下 target",
+      userMessage: "u",
+      targetFiles: ["js/target.js"],
+    });
+    expect(context.prompt).toContain("部分文件全文");
+    for (const marker of ["/* TARGET */", "/* A */", "color: teal", "<!doctype html>"]) {
+      expect(context.prompt).toContain(marker);
+    }
+    expect(context.prompt).not.toContain("/* OTHER */");
+    expect(context.prompt).toContain("- js/other.js（");
+    // Target first, in the order of SPEC §5.4.
+    expect(context.prompt.indexOf('<file path="js/target.js">')).toBeLessThan(
+      context.prompt.indexOf('<file path="index.html">'),
+    );
   });
 
   it("says so when some bodies are left out", () => {
@@ -264,6 +307,20 @@ describe("buildRepairContext", () => {
 
   it("has no recent turns", () => {
     expect(context.prompt).not.toContain("最近的对话");
+  });
+
+  it("names runtime issues as such and carries the user's note", () => {
+    const runtime = buildRepairContext({
+      plan,
+      files,
+      issues: [{ kind: "runtime", message: "boom", file: "js/app.js", line: 1 }],
+      origin: "runtime",
+      userMessage: "点按钮时报错",
+    });
+    expect(runtime.prompt).toContain("## 需要修复的问题（预览运行时报出的错误");
+    expect(runtime.prompt).toContain("用户补充：点按钮时报错");
+    expect(context.prompt).toContain("## 需要修复的问题（自检发现）");
+    expect(context.prompt).not.toContain("用户补充");
   });
 
   it("still works when the entry file itself is missing", () => {

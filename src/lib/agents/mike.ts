@@ -85,7 +85,7 @@ export function normalizeDecision(output: MikeOutput): MikeDecision {
 /**
  * Makes the intent fit the project (SPEC §5.3): a project without a version
  * can only be created, and one that has a version cannot be created again,
- * which would throw away its title and plan.
+ * which would throw away its title and plan. An edit always has a brief.
  */
 export function settleIntent(
   decision: MikeDecision,
@@ -105,6 +105,10 @@ export function settleIntent(
       requirements: decision.requirements.length > 0 ? decision.requirements : [fallback],
     };
   }
-  if (decision.intent === "create") return { ...decision, intent: "edit" };
+  const intent = decision.intent === "create" ? "edit" : decision.intent;
+  if (intent === "edit") {
+    // Alex needs a task; without one, the user's words are the best there is.
+    return { ...decision, intent, brief: decision.brief || context.userMessage };
+  }
   return decision;
 }
