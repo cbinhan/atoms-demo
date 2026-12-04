@@ -127,6 +127,17 @@
 - 顺带修掉的两个问题（都是在浏览器里实测发现的）：
   - **预览数据过期**（Step 2 的 `use-preview-bridge.ts`）：Next 会把离开的页面留在后台，再回来时浏览器会用拼装时的旧数据重新加载 iframe，而那时没有人在监听。结果是回到工作区后应用显示旧数据，下一次写入还会被丢弃。现在页面重新显示时会用最新数据重建 iframe。
   - **向右拖动分隔条没反应**：预览 iframe 是独立文档，鼠标移到它上面后主页面收不到移动事件。现在分隔条被悬停或拖动时，iframe 不响应鼠标。
+- 取消落库的加固（2026-12-04，你提出：开启 `supportsCancellation` 后函数可能在客户端断开时被立即终止）：
+  - 原来的实现已经把整个 run 交给了 `after()`，但有两处不够稳：用的是回调写法 `after(() => promise)`，回调要等响应关闭后才执行；cancelled 是在编排逻辑的 catch 里写的，要等 LLM 调用因 abort 退出之后才落库。
+  - 现在：路由用 `after(promise)`，promise 在调用时立刻登记到平台的 `waitUntil`；中止信号触发的那一刻就写入 cancelled、结束时间、已知的 tokens 和“已停止”消息，不等模型调用退出，之后收尾时不重复写。
+  - 用的是 Next.js 的 `after`，没有新增 `@vercel/functions`：`after` 在 Vercel 上底层就是 `waitUntil`，本地 `next start` 也同样生效，不用多一个依赖。
+  - 顺带理清了两点：tokens 改为从各个 agent 回合实时汇总，取消时能记下已经返回的模型调用的用量；“开始提交结果”成为一个明确的界线，之前的停止一定取消，之后的停止不再生效（提问的回答也适用）。
+  - 客户端停止后第一次检查服务端状态的间隔从 400ms 改为 200ms。
+  - 测试：编排层用一个“不理会 abort、由测试手动放行”的模型调用，验证 abort 之后模型调用还没返回时 run 已经是 cancelled、马上能再发起 run、之后不会重复写“已停止”；路由层把 `after` 换成记录器，模拟客户端断开后**只等待交给 `after` 的那个 promise**，验证 cancelled 和“已停止”都已落库、下一条消息得到 200。两处改动各做了一次反向验证（改回旧写法，对应用例会失败）。
+  - 实测（生产构建 + mock，真实 HTTP）：停止后不做任何等待立刻再发，5 次都是第一次就被接受，没有出现 409。
+  - **顺带发现并修掉一个会让线上“停止”偶尔失效的问题**。新加的路由测试偶发失败（约 20 次全量测试出现 1 次）：客户端断开后 run 没有被取消，照常跑完并产出了版本。原因和垃圾回收有关：路由原来用 `AbortSignal.any([request.signal, …])`，返回响应后没有任何地方再引用 `request`；而 `Request` 对象一旦被回收，它的 `signal` 就不再跟随原始信号，断开传不到 run。用 `node --expose-gc` 单独验证过：只留 `request.signal`、回收 `Request` 后再 abort，信号不会触发。之前手动测试每次都成功，只是因为那几秒里还没发生回收；线上一次生成要一分钟左右，被回收的机会大得多。
+    - 修法：新增 `src/lib/run-signal.ts`，自己持有 `AbortController`，用普通定时器做 280 秒软超时，显式监听 `request.signal`，并在 run 结束前一直持有 `request`。
+    - 测试：`vitest.config.mts` 加了 `--expose-gc`；新增用例在强制 GC 之后再断开，旧实现下 3 次都失败，新实现下通过；全量测试连跑 20 次没有再失败。
 - 已知问题 / 待办：
   - **线上的取消还没验证**。`vercel.json` 里 `functions` 的键写成了 `src/app/api/projects/*/runs/route.ts`，Vercel 文档没有说明 App Router 加 `src/` 目录、带 `[id]` 的路径该怎么写。写错的表现是构建失败，或者线上点停止后仍然产出版本。push 后需要验证一次。
   - 被中途停止的 Alex 调用不计 tokens：流没有走到结束，拿不到用量（OpenRouter 仍会按已输出的部分计费）。Step 6 做预算时要考虑。
@@ -134,7 +145,7 @@
   - 开发模式下 Alex 的 mock 输出约 12 秒，是为了方便手动点停止。
   - `error.tsx` / `not-found.tsx`、限流、小屏布局按计划留给 Step 6；工作区加载失败时目前显示一段文字和刷新提示。
 - 验证结果：
-  - `pnpm typecheck && pnpm lint && pnpm test` 全部通过（22 个测试文件，459 个用例），`pnpm build` 成功。
+  - `pnpm typecheck && pnpm lint && pnpm test` 全部通过（24 个测试文件，484 个用例），`pnpm build` 成功。
   - mock 模式，Claude 用本机 headless Chrome 实测（`MOCK_LLM=1`，dev 库）：
     - 首页输入需求 → 进入工作区 → 出现计划卡片 → 代码 Tab 里 4 个文件逐个出现并自动跟随 → v1 → 预览里的记账本添加一笔账目成功；
     - 刷新后消息、v1、应用里新加的账目都在，没有重新触发生成；首页“我的项目”列出该项目；

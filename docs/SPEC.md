@@ -118,6 +118,7 @@ src/
   lib/
     env.ts  identity.ts  ratelimit.ts  slug.ts  text.ts
     api-error.ts（统一错误格式）  api-server.ts（路由共用的小工具）  workspace.ts（加载工作区数据）
+    run-signal.ts（run 的中止信号：客户端断开或软超时）
     db/         schema.ts  client.ts  repo.ts
     llm/        types.ts（真实与 mock 共用的接口）  provider.ts  models.ts  structured.ts  mock.ts  mock-app.ts
     agents/     orchestrator.ts  mike.ts  alex.ts  turn.ts  schemas.ts  plan.ts  prompts/
@@ -410,8 +411,11 @@ DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`mess
 其他规则：
 
 - **取消**：客户端 abort 请求 → 服务端中止 LLM 调用 → run 标记为 cancelled。已完成的消息保留，Alex 没写完的输出丢弃。
-  - 服务端的中止信号由三处触发：`request.signal`、响应流被取消、280 秒软超时。
-  - 在 Vercel 上，只有在 `vercel.json` 里给 runs 路由设置 `supportsCancellation: true`，客户端断开才会传到 `request.signal`；断开后函数随时可能被回收，所以整个 run 的 promise 交给 `after()`，保证终态能写进数据库。
+  - 服务端的中止信号由三处触发：`request.signal`、响应流被取消、280 秒软超时。它由 `lib/run-signal.ts` 的 `createRunSignal` 生成：自己持有一个 `AbortController`，用普通定时器做超时，显式监听 `request.signal`，并在 run 结束前一直持有 `request` 对象。不用 `AbortSignal.any`：它对来源信号只是弱引用，而 `Request` 对象一旦被垃圾回收，它的 `signal` 就不再跟随原始信号，之后的断开会丢失（已用强制 GC 实测）。run 比发起它的 handler 活得久，所以必须有人持有 `request`。
+  - 在 Vercel 上，只有在 `vercel.json` 里给 runs 路由设置 `supportsCancellation: true`，客户端断开才会传到 `request.signal`。开启后，客户端一断开函数就可能被终止，abort 之后的代码不保证执行，只有交给 `waitUntil` 的工作一定会跑完。
+  - 所以 run 的 promise 以 `after(promise)` 的形式交给平台（Next.js 的 `after` 在 Vercel 上就是 `waitUntil`）。传的是 promise 本身而不是回调：promise 在调用时立刻登记，回调要等响应关闭后才执行。这个 promise 覆盖取消时必须完成的全部落库：run 的 cancelled 状态、结束时间、已知的 tokens 和“已停止”消息（同一个 batch）。
+  - 中止信号触发的那一刻就开始写 cancelled，不等 LLM 调用退出。这样项目马上可以接受下一条消息，不会因为模型调用退出得慢而返回 409。之后编排逻辑收尾时不会重复写入。
+  - 两种情况不算停止：软超时（按失败处理，或保留第一轮结果，见 §5.3）；已经开始提交结果（版本，或提问的回答）之后才到达的停止，这时 run 照常完成。
   - 客户端停止或连接中断后，服务端还需要一点时间收尾。客户端进入“等待”状态，轮询 `GET /api/projects/:id`，等 `activeRun` 为空后用服务端数据替换本地状态。页面加载时发现 `activeRun` 不为空也这样处理。
 - **落库的系统消息**：失败时一条 `role=system, kind=error`（`data` 里有错误码、是否可重试和原请求，刷新后仍能重试）；取消时一条 `role=system, kind=text`，内容是“已停止”；产出版本时一条 `kind=version` 的版本卡片消息。
 - **LLM 瞬时错误**：在第一个 token 到达前自动重试 1 次（AI SDK 的 `maxRetries: 1`）。
