@@ -31,14 +31,14 @@
       5. 生成应用的云端共享数据
    8. AI 协作方式：本项目用 Claude Code、按“规格驱动 + 分步 prompt”的方式开发，`CLAUDE.md`、`docs/SPEC.md`、`docs/prompts/` 都在仓库中。
 4. **`docs/SUBMISSION.md`**（贴回笔试文档的说明文档，1–2 页）：
-   - 开头列出线上链接和 GitHub 链接。
+   - 开头列出线上链接和 GitHub 链接，并注明“部署在 Vercel，国内访问需要代理”。
    - 正文分三部分：实现思路与关键取舍；当前完成程度（做了什么、没做什么）；继续投入的话怎么扩展、优先级怎么判断。
 5. **最终检查**（逐项汇报）：
    - 生产环境变量齐全，生产库已迁移。
    - OpenRouter key 设置了额度上限，限流阈值是正式值。
    - GitHub 仓库是 public，git 历史里没有任何 `.env*` 文件。
    - `pnpm typecheck && pnpm lint && pnpm test && pnpm build` 全部通过。
-   - 自定义域名在国内可以访问（用 itdog 检测）。
+   - README 和 SUBMISSION 都注明了“部署在 Vercel，国内访问需要代理”。（自定义域名和 itdog 检测暂不做，不检查，见 SPEC §0.3。）
 
 ## 完成标准
 

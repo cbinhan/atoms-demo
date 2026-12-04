@@ -1,8 +1,10 @@
-# 部署指南（Vercel + Neon + 自定义域名）
+# 部署指南（Vercel + Neon）
 
 本文是线上部署的操作清单。代码推到 GitHub 的 `main` 分支后，Vercel 会自动部署；数据库迁移需要在本地手动执行。
 
 > 所有密钥只填在 Vercel 的环境变量里，或者只存在本地的 `.env.local` 中，**不要提交到仓库**。
+
+> **线上只使用 Vercel 默认域名（`*.vercel.app`），国内访问需要代理。** 绑定自定义域名和 itdog 检测暂不做，原因见 SPEC §0.3；操作方法保留在文末附录，以后需要时再用。
 
 ---
 
@@ -26,7 +28,7 @@
 | `MOCK_LLM` | `0` | 固定值。线上使用真实模型 |
 | `OPENROUTER_API_KEY` | `sk-or-…` | <https://openrouter.ai/keys> 新建一个 key，并设置额度上限。`MOCK_LLM=0` 时必填，缺了会导致所有依赖环境变量的接口（包括 `/api/health`）报错 |
 | `IP_HASH_SALT` | 32 位十六进制随机串 | 本地执行 `openssl rand -hex 16` 生成，**不要和本地 `.env.local` 共用** |
-| `APP_URL` | `https://<你的域名>` | 绑定自定义域名之前，可以先填 Vercel 分配的 `https://<项目名>.vercel.app`，绑定后再改 |
+| `APP_URL` | `https://<项目名>.vercel.app` | Vercel 项目首页显示的 Production 域名 |
 
 下面这些变量可以不填，默认值见 `.env.example` 或 SPEC §2.3：
 
@@ -49,33 +51,17 @@ DATABASE_URL="<production 分支连接串>" pnpm db:migrate
 - 以后每次新增迁移文件（`drizzle/` 目录），都要在 push 前后对生产库再执行一次。
 - 如果 pooled 连接串迁移报错，改用 Neon **Connect** 中关闭 Connection pooling 后得到的直连串。
 
-## 4. 验证 Vercel 默认域名
+## 4. 验证线上地址
 
-部署完成后打开：
+在国内需要先开启代理，然后打开：
 
 - `https://<项目名>.vercel.app/`：显示 “Atoms Demo · 建设中”。
 - `https://<项目名>.vercel.app/api/health`：返回 `{"ok":true,"db":"ok","time":"…"}`。
 - 浏览器 DevTools → Application → Cookies：能看到 `atoms_aid`，带有 `HttpOnly`、`Secure`、`SameSite=Lax`。
 
-## 5. 绑定自定义域名
+验证通过后，把线上地址填进 `README.md` 和 `docs/PROGRESS.md`。
 
-**为什么要绑**：`*.vercel.app` 在国内可能被 DNS 污染、拦截或限速，而评审很可能在国内访问。自定义域名可以绕开这些问题。
-
-1. 在任意注册商（阿里云、腾讯云、Cloudflare、Namecheap 等）买一个便宜的 `.com` 域名。
-2. Vercel → 项目 → **Settings → Domains → Add**，输入域名，例如 `atoms-demo.com` 或子域名 `app.example.com`。
-3. Vercel 会显示需要添加的 DNS 记录。**以页面显示的值为准**：根域名一般是 **A 记录**，子域名一般是 **CNAME 记录**。
-4. 到域名注册商的 DNS 管理里添加这些记录，等待 Vercel 显示 **Valid Configuration**。HTTPS 证书会自动签发。
-5. 把 `APP_URL` 改成 `https://<你的域名>`，然后 Redeploy。
-6. 回到 `docs/PROGRESS.md` 和 `README.md`，填上线上地址。
-
-## 6. 用 itdog 检查国内访问
-
-1. 打开 <https://www.itdog.cn/http/>，输入 `https://<你的域名>/api/health` 并开始测试。
-2. 期望大部分国内节点返回 **200**，响应时间在可接受范围内（几百毫秒到 2 秒）。
-3. 可以用同样的方法测一下 `https://<项目名>.vercel.app/api/health` 作对比。如果 vercel.app 地址大面积失败而自定义域名正常，说明绑定域名是必要的。
-4. 如果自定义域名也大面积失败，先用 <https://www.itdog.cn/dns/> 检查 DNS 解析是否已经生效。
-
-## 7. 日常发布流程
+## 5. 日常发布流程
 
 1. 本地完成修改，确认 `pnpm typecheck && pnpm lint && pnpm test` 通过。
 2. 如果有新的迁移，执行 `DATABASE_URL="<production 分支连接串>" pnpm db:migrate`。
@@ -89,4 +75,24 @@ DATABASE_URL="<production 分支连接串>" pnpm db:migrate
 | `/api/health` 返回 503 `{"ok":false,"db":"error"}` | 到 Vercel → **Logs** 查看 `[health]` 日志：`Invalid environment variables: …` 表示列出的变量缺失或格式不对，检查第 2 节；`NeonDbError` 等错误表示连接串不对或 Neon 计算实例异常。改完后 Redeploy |
 | 安装依赖失败，提示 pnpm 版本或 lockfile 不兼容 | 项目在 `package.json` 中声明了 `packageManager: pnpm@12.26.0`。在环境变量里加上 `ENABLE_EXPERIMENTAL_COREPACK=1`（作用范围选全部）后 Redeploy |
 | 构建时报 Node 版本过低 | Settings → General → Node.js Version 改为 22 或更高 |
-| 国内打不开 | 检查是否绑定了自定义域名、DNS 是否生效，再用 itdog 复测 |
+| 国内打不开 | 已知限制：`*.vercel.app` 在国内可能被拦截或限速，开启代理后再访问。开了代理仍然打不开，再按上面几行排查 |
+
+---
+
+## 附录：绑定自定义域名与 itdog 检测（暂不做）
+
+> 当前**不执行**本附录，后续 Step 的验收也不检查这两项。原因见 SPEC §0.3：暂不绑定自定义域名，线上使用 `*.vercel.app` 并注明“国内访问需要代理”；itdog 检测是为了确认自定义域名在国内能访问，不绑域名就没有意义。以后决定要做时，按下面的步骤操作，并同步修改 SPEC §0.3。
+
+**绑定自定义域名**（`*.vercel.app` 在国内可能被 DNS 污染、拦截或限速，自定义域名可以绕开）：
+
+1. 在任意注册商（阿里云、腾讯云、Cloudflare、Namecheap 等）买一个便宜的 `.com` 域名。
+2. Vercel → 项目 → **Settings → Domains → Add**，输入域名，例如 `atoms-demo.com` 或子域名 `app.example.com`。
+3. Vercel 会显示需要添加的 DNS 记录。**以页面显示的值为准**：根域名一般是 **A 记录**，子域名一般是 **CNAME 记录**。
+4. 到域名注册商的 DNS 管理里添加这些记录，等待 Vercel 显示 **Valid Configuration**。HTTPS 证书会自动签发。
+5. 把 `APP_URL` 改成 `https://<你的域名>`，然后 Redeploy。
+
+**用 itdog 检查国内访问**：
+
+1. 打开 <https://www.itdog.cn/http/>，输入 `https://<你的域名>/api/health` 并开始测试。
+2. 期望大部分国内节点返回 **200**，响应时间在几百毫秒到 2 秒之间。
+3. 如果大面积失败，先用 <https://www.itdog.cn/dns/> 检查 DNS 解析是否已经生效。

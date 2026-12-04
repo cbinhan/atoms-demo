@@ -46,7 +46,7 @@
   3. 记下两个分支的连接串。
 - [ ] **OpenRouter**：充值 $20 左右，创建 API key 并设置额度上限。要用的模型是 `anthropic/claude-sonnet-5.5`（Alex）和 `anthropic/claude-haiku-5.5`（Mike），开工前到 openrouter.ai/models 确认它们仍然可用。
 - [ ] **Vercel、GitHub**：注册好账号；建议安装 `gh` 并执行 `gh auth login`。
-- [ ] **自定义域名**（建议）：买一个便宜的 `.com`。`*.vercel.app` 在国内可能被拦截或限速，而评审很可能在国内。
+- [ ] ~~**自定义域名**~~（**暂不做**，见 SPEC §0.3）：线上先用 `*.vercel.app`。它在国内可能被拦截或限速，所以 README 和提交说明里要写明“部署在 Vercel，国内访问需要代理”。
 - [ ] **本地环境**：Node 22、git、`corepack enable`（启用 pnpm），然后按官方文档安装 Claude Code：https://code.claude.com/docs/en/quickstart
 - [ ] **体验一次 Atoms**（可选）：拿到额度后完整走一遍“描述 → 生成 → 修改 → 看版本 → 发布”，记下你觉得核心的交互。如果和 SPEC §0.2 有出入，开工前告诉 Claude Code 补充进 SPEC。不需要截图。
 - [ ] **放置工具包**：新建空目录，放入 `CLAUDE.md`、`docs/`、`.claude/`，执行 `git init`，再运行 `claude`。可以输入 `/context all` 确认 CLAUDE.md 已经加载。
@@ -55,7 +55,7 @@
 
 | Step | 执行 | 你要手动做的 | 重点验收 |
 |---|---|---|---|
-| 1 | `/plan 执行 docs/prompts/01-setup-deploy.md` | 1. 填写 `.env.local`：`DATABASE_URL` 用 dev 分支；`IP_HASH_SALT` 可用 `openssl rand -hex 16` 生成；先设 `MOCK_LLM=1`。<br>2. 按 `docs/DEPLOY.md` 在 Vercel 导入仓库、配置生产环境变量、迁移生产库、绑定域名。 | 线上 `/api/health` 正常；itdog 测试国内可以访问 |
+| 1 | `/plan 执行 docs/prompts/01-setup-deploy.md` | 1. 填写 `.env.local`：`DATABASE_URL` 用 dev 分支；`IP_HASH_SALT` 可用 `openssl rand -hex 16` 生成；先设 `MOCK_LLM=1`。<br>2. 按 `docs/DEPLOY.md` 在 Vercel 导入仓库、配置生产环境变量、迁移生产库（绑定域名、itdog 检测暂不做，见 SPEC §0.3）。 | 线上 `/api/health` 正常（国内需开代理访问） |
 | 2 | `/plan 执行 docs/prompts/02-runtime.md` | — | `/dev/runtime-lab` 中：数据刷新后还在、图表正常、错误能定位到正确的文件和行号 |
 | 3 | `/plan 执行 docs/prompts/03-generate.md` | 先用 mock 验证，再把 `MOCK_LLM` 改成 `0` 用真实模型试一次，push 后线上再试一次 | 一句话生成可用的应用；刷新后一切都在 |
 | 4 | `/plan 执行 docs/prompts/04-iterate-versions.md` | 按 prompt 里的四轮对话走一遍 | 版本的查看和恢复正确；运行错误能一键修复 |

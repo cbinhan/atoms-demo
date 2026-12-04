@@ -46,11 +46,12 @@
 - 已知问题 / 待办：
   - 开发模式下，首次访问页面会返回两条相同值的 `Set-Cookie: atoms_aid`（Expires 差 1 秒）；生产构建（`next start`）只有一条，无影响。
   - `eslint-config-next` 依赖的部分插件声明的 peer 是 eslint ≤ 9，但模板自带 eslint 10；pnpm 会报 peer 警告，lint 运行正常。
-  - 待你操作：在 `.env.local` 补齐变量；执行 `pnpm db:migrate`（dev 分支）；按 `docs/DEPLOY.md` 完成 Vercel 部署、生产库迁移、绑定域名和 itdog 检查，然后把 Step 1 改为 ✅ 并填写线上地址。
+  - 决定（2026-12-04）：绑定自定义域名、itdog 检测暂不做，原因见 SPEC §0.3。线上使用 `*.vercel.app`，README 注明“部署在 Vercel，国内访问需要代理”。SPEC、DEPLOY.md（改为附录）、BUILD_GUIDE、prompts 01/07 已同步。
+  - 待你操作：按 `docs/DEPLOY.md` 完成 Vercel 部署和生产库迁移，验证线上 `/api/health`，然后把 Step 1 改为 ✅，并在这里和 README 填上线上地址。
 - 手动验证结果（本地，Claude 执行）：
   - `pnpm typecheck && pnpm lint && pnpm test`（9 个用例）全部通过，`pnpm build` 成功（`.env.local` 中没有 `IP_HASH_SALT` 时也能构建）。
   - `next dev` 和 `next start`：`/api/health` 返回 `{"ok":true,"db":"ok"}`（连接 `.env.local` 中的 Neon 数据库）；首次访问下发 `atoms_aid`，生产模式带 `Secure`；带合法 cookie 时不再下发；非法 cookie 会被替换；首次请求中 `getOwnerId()` 已经能读到新 id（临时路由验证，已删除）；三个安全头齐全。
-  - `pnpm db:migrate` 未执行（本会话没有权限读取 `.env.local`），需要你执行。
+  - `pnpm db:migrate`（dev 分支）：本会话没有权限读取 `.env.local`，由你补好 `.env.local` 后执行完成。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）

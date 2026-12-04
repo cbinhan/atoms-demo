@@ -34,8 +34,9 @@
       - 在 Vercel 导入仓库；
       - 生产环境变量的清单和每个变量的来源（`DATABASE_URL` 用 Neon main 分支，`MOCK_LLM=0`）；
       - 生产库迁移命令：`DATABASE_URL="<main 分支连接串>" pnpm db:migrate`；
-      - 绑定自定义域名的方法，以及原因（`*.vercel.app` 在国内可能被拦截或限速）；
-      - 用 itdog.cn 检查国内能否访问。
+      - ~~绑定自定义域名的方法，以及原因（`*.vercel.app` 在国内可能被拦截或限速）；~~
+      - ~~用 itdog.cn 检查国内能否访问。~~
+      - （以上两项已改为暂不做，见 SPEC §0.3；DEPLOY.md 中保留为附录。README 注明“部署在 Vercel，国内访问需要代理”。）
     - README 先写一句项目介绍，再写“线上地址：待补充”。
 
 ## 不要做
