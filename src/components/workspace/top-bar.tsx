@@ -1,0 +1,32 @@
+"use client";
+
+import { ArrowLeftIcon } from "lucide-react";
+import Link from "next/link";
+
+import { Badge } from "@/components/ui/badge";
+import { useWorkspace } from "@/stores/workspace-store";
+
+export function TopBar() {
+  const title = useWorkspace((state) => state.project.title);
+  const icon = useWorkspace((state) => state.project.icon);
+  const versionNumber = useWorkspace((state) => state.version?.number ?? null);
+
+  return (
+    <header className="flex h-12 shrink-0 items-center gap-3 border-b px-3">
+      <Link
+        href="/"
+        className="flex items-center gap-1 rounded-md px-1.5 py-1 text-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+      >
+        <ArrowLeftIcon className="size-4" />
+        首页
+      </Link>
+      <h1 className="flex min-w-0 items-center gap-1.5 text-sm font-medium" data-testid="project-title">
+        {icon && <span aria-hidden>{icon}</span>}
+        <span className="truncate">{title || "未命名项目"}</span>
+      </h1>
+      <Badge variant={versionNumber === null ? "outline" : "secondary"} data-testid="version-badge">
+        {versionNumber === null ? "尚未生成" : `v${versionNumber}`}
+      </Badge>
+    </header>
+  );
+}
