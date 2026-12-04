@@ -92,6 +92,10 @@
     - 故意出错：显示 2 条问题，第一条是 `js/app.js:14`（`undefinedFn()` 所在行），第二条 rejection 定位到 `js/app.js:11`。
   - 你已在浏览器里复核（2026-12-04，`http://localhost:3000/dev/runtime-lab`）：`#todo`、`#chart`、`#error` 三项都正常。
   - 复核后的调整：图表示例里折线原先被柱子挡住，给数据集加了 `order`，让折线画在柱子上层（只改示例，不涉及运行时）。
+- 线上验证（2026-12-04，push 后 Vercel 自动部署，Claude 复核）：
+  - `https://atoms-demo-alpha.vercel.app/vendor/{tailwind,lucide,chart}.js` 都返回 200，`Content-Type: application/javascript`。
+  - `/dev/runtime-lab` 和 `/dev` 返回 404。
+  - 首页 200；`/api/health` 返回 `{"ok":true,"db":"ok",…}`。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）
