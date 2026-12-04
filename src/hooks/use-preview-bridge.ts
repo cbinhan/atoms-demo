@@ -100,9 +100,24 @@ export function usePreviewBridge(options: PreviewBridgeOptions): void {
     }
   });
 
+  const requestRebuild = useEffectEvent(() => {
+    const session = sessionRef.current;
+    if (!session?.doc || session.stale) return;
+    session.stale = true;
+    options.onSelfReload?.();
+  });
+
   // A layout effect subscribes before the browser can start loading the
   // srcdoc, so even the document's first messages are received.
   useLayoutEffect(() => {
+    // This effect also runs when a page that was kept alive in the background
+    // is shown again. Nothing listened in the meantime, and putting the page
+    // back can make the browser load the iframe's srcdoc anew. That document
+    // holds the data baked in at assembly time, not the app's latest writes,
+    // and it announced itself while nobody listened. So if a document had
+    // already introduced itself before, rebuild the iframe with current data.
+    requestRebuild();
+
     const onMessage = (event: MessageEvent) => handleMessage(event);
     const flush = () => getAppDataStore().flush(scope);
     const onVisibilityChange = () => {
