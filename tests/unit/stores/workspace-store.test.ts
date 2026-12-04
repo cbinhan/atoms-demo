@@ -62,6 +62,7 @@ const workspace = (overrides: Partial<WorkspaceDTO> = {}): WorkspaceDTO => ({
   messages: [],
   version: null,
   files: null,
+  versions: [],
   activeRun: null,
   ...overrides,
 });

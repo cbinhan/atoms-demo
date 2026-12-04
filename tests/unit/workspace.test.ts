@@ -36,6 +36,7 @@ describe("loadWorkspace", () => {
       messages: [],
       version: null,
       files: null,
+      versions: [],
       activeRun: null,
     });
   });
@@ -43,6 +44,7 @@ describe("loadWorkspace", () => {
   it("includes the current version's files and a running run", async () => {
     const repo = new FakeRepo();
     repo.seedProject({ id: "p1", ownerId: "alice" });
+    repo.seedVersion("p1", { "index.html": "<p>old</p>" }, 2);
     repo.seedVersion("p1", { "index.html": "<p>x</p>" }, 3);
     await repo.startRun({
       runId: "r1",
@@ -57,6 +59,9 @@ describe("loadWorkspace", () => {
     const workspace = await loadWorkspace(repo, "p1", "alice", now);
     expect(workspace?.version?.number).toBe(3);
     expect(workspace?.files).toEqual({ "index.html": "<p>x</p>" });
+    // The list for the versions tab: newest first, without files.
+    expect(workspace?.versions.map((version) => version.number)).toEqual([3, 2]);
+    expect(JSON.stringify(workspace?.versions)).not.toContain("<p>");
     expect(workspace?.activeRun).toEqual({ id: "r1", startedAt: now.toISOString() });
     expect(JSON.stringify(workspace)).not.toContain("alice");
   });

@@ -133,9 +133,17 @@ export type WorkspaceDTO = {
   /** The current version and its files, or null before the first one. */
   version: VersionDTO | null;
   files: Record<string, string> | null;
+  /** Every version without files, newest first: the versions tab. */
+  versions: VersionDTO[];
   /** A run that has not finished yet; no new run can start while it exists. */
   activeRun: ActiveRunDTO | null;
 };
+
+/** `GET /api/projects/:id/versions/:vid`. */
+export type VersionFilesDTO = { version: VersionDTO; files: Record<string, string> };
+
+/** `POST /api/projects/:id/versions/:vid/restore`: the new version and its card. */
+export type RestoreResultDTO = VersionFilesDTO & { project: ProjectDTO; message: MessageDTO };
 
 // ---------------------------------------------------------------------------
 // Events

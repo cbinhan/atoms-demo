@@ -25,9 +25,10 @@ export async function loadWorkspace(
   const project = await repo.getProjectForOwner(projectId, ownerId);
   if (!project) return null;
 
-  const [messages, current, activeRun] = await Promise.all([
+  const [messages, current, versions, activeRun] = await Promise.all([
     repo.listMessages(projectId),
     project.currentVersionId ? repo.getVersion(projectId, project.currentVersionId) : null,
+    repo.listVersions(projectId),
     repo.getActiveRun(projectId, now),
   ]);
   return {
@@ -35,6 +36,7 @@ export async function loadWorkspace(
     messages,
     version: current?.version ?? null,
     files: current?.files ?? null,
+    versions,
     activeRun,
   };
 }

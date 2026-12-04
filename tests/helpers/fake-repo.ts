@@ -99,9 +99,10 @@ export class FakeRepo implements Repo {
     return { ...this.strip(project) };
   }
 
-  seedVersion(projectId: string, files: Record<string, string>, number = 1): VersionDTO {
+  /** Adds a version directly and makes it current. */
+  seedVersion(projectId: string, files: Record<string, string>, number = 1, id?: string): VersionDTO {
     const version: VersionDTO = {
-      id: `seed-version-${number}`,
+      id: id ?? `seed-version-${number}`,
       projectId,
       number,
       summary: "seed",
@@ -176,6 +177,14 @@ export class FakeRepo implements Repo {
     return found && found.version.projectId === projectId ? structuredClone(found) : null;
   }
 
+  async listVersions(projectId: string): Promise<VersionDTO[]> {
+    this.enter("listVersions");
+    return [...this.versions.values()]
+      .filter(({ version }) => version.projectId === projectId)
+      .sort((a, b) => b.version.number - a.version.number)
+      .map(({ version }) => structuredClone(version));
+  }
+
   async nextVersionNumber(projectId: string): Promise<number> {
     this.enter("nextVersionNumber");
     let latest = 0;
@@ -228,6 +237,11 @@ export class FakeRepo implements Repo {
   async commitVersion(input: CommitVersionInput): Promise<CommitVersionResult> {
     this.enter("commitVersion");
     const project = this.project(input.projectId);
+    for (const { version } of this.versions.values()) {
+      if (version.projectId === input.projectId && version.number === input.version.number) {
+        throw Object.assign(new Error("duplicate version number"), { code: "23505" });
+      }
+    }
     const version: VersionDTO = {
       id: input.version.id,
       projectId: input.projectId,
@@ -245,8 +259,8 @@ export class FakeRepo implements Repo {
     const stored = input.messages.map(toDTO);
     this.messages.push(...structuredClone(stored));
 
-    const run = this.runs.get(input.runId);
-    if (run?.status === "running") {
+    const run = input.runId ? this.runs.get(input.runId) : undefined;
+    if (run?.status === "running" && input.totals) {
       run.status = "succeeded";
       run.versionId = version.id;
       run.tokensIn = input.totals.tokensIn;

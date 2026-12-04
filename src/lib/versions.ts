@@ -1,0 +1,95 @@
+import "server-only";
+
+import { mergePlan } from "@/lib/agents/plan";
+import { isUniqueViolation, type NewMessage, type Repo } from "@/lib/db/repo";
+import type { ProjectDTO, RestoreResultDTO } from "@/lib/sse/events";
+
+/**
+ * Restoring a version (SPEC §9). Versions are never changed or removed: a
+ * restore copies the old snapshot into a new version and makes that current.
+ * It is not a run and calls no model.
+ */
+
+export const RESTORE_BUSY_TEXT = "还有一次生成没有结束，请等它结束后再恢复。";
+export const RESTORE_CONFLICT_TEXT = "刚刚有新版本产生，请稍后再试。";
+export const VERSION_NOT_FOUND_TEXT = "这个版本不存在。";
+
+export type RestoreOutcome =
+  | { ok: true; result: RestoreResultDTO }
+  | { ok: false; code: "not_found" | "busy"; message: string };
+
+export type RestoreInput = {
+  /** The project, already checked to belong to the caller. */
+  project: ProjectDTO;
+  versionId: string;
+  now?: Date;
+  newId?: () => string;
+};
+
+export const restoredSummary = (number: number) => `恢复自 v${number}`;
+
+export async function restoreVersion(repo: Repo, input: RestoreInput): Promise<RestoreOutcome> {
+  const { project } = input;
+  const now = input.now ?? new Date();
+  const newId = input.newId ?? (() => crypto.randomUUID());
+
+  const source = await repo.getVersion(project.id, input.versionId);
+  if (!source) return { ok: false, code: "not_found", message: VERSION_NOT_FOUND_TEXT };
+
+  // A run in progress would commit on top of the files it started from and
+  // undo the restore.
+  if (await repo.getActiveRun(project.id, now)) {
+    return { ok: false, code: "busy", message: RESTORE_BUSY_TEXT };
+  }
+
+  const versionId = newId();
+  const number = await repo.nextVersionNumber(project.id);
+  const summary = restoredSummary(source.version.number);
+  const card: NewMessage = {
+    id: newId(),
+    projectId: project.id,
+    runId: null,
+    role: "system",
+    agent: null,
+    kind: "version",
+    content: summary,
+    data: { type: "version", versionId, number, source: "restore" },
+    steps: null,
+    meta: null,
+    createdAt: now,
+  };
+
+  try {
+    const committed = await repo.commitVersion({
+      runId: null,
+      projectId: project.id,
+      version: {
+        id: versionId,
+        number,
+        files: source.files,
+        summary,
+        source: "restore",
+        // The snapshot is the same, and so is what the self-check found in it.
+        issues: source.version.issues,
+        createdAt: now,
+      },
+      plan: mergePlan(project.plan, null, Object.keys(source.files)),
+      messages: [card],
+      totals: null,
+    });
+    return {
+      ok: true,
+      result: {
+        version: committed.version,
+        files: source.files,
+        project: committed.project,
+        message: committed.messages[0],
+      },
+    };
+  } catch (error) {
+    // Another version took the number first (a second click, or a run that
+    // started and finished in between).
+    if (isUniqueViolation(error)) return { ok: false, code: "busy", message: RESTORE_CONFLICT_TEXT };
+    throw error;
+  }
+}

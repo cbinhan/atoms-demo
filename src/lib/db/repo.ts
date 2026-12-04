@@ -88,7 +88,8 @@ export type StartRunResult =
 export type RunTotals = { tokensIn: number; tokensOut: number; finishedAt: Date };
 
 export type CommitVersionInput = {
-  runId: string;
+  /** The run that produced the version; null for a restore, which is no run. */
+  runId: string | null;
   projectId: string;
   version: {
     id: string;
@@ -101,9 +102,10 @@ export type CommitVersionInput = {
     createdAt: Date;
   };
   plan: ProjectPlan;
-  /** Alex's message and the version card. */
+  /** Alex's message and the version card, or just the card for a restore. */
   messages: NewMessage[];
-  totals: RunTotals;
+  /** The run's totals; null together with `runId`. */
+  totals: RunTotals | null;
 };
 
 export type CommitVersionResult = {
@@ -131,6 +133,8 @@ export interface Repo {
 
   /** Null unless the version belongs to the project. */
   getVersion(projectId: string, versionId: string): Promise<VersionWithFiles | null>;
+  /** All versions of the project without their files, newest first. */
+  listVersions(projectId: string): Promise<VersionDTO[]>;
   nextVersionNumber(projectId: string): Promise<number>;
 
   getActiveRun(projectId: string, now: Date): Promise<ActiveRunDTO | null>;
@@ -138,7 +142,8 @@ export interface Repo {
   startRun(input: StartRunInput): Promise<StartRunResult>;
   /**
    * Stores a new version, makes it current, stores the messages that announce
-   * it and marks the run succeeded, all or nothing.
+   * it and, for a run, marks the run succeeded, all or nothing. A version
+   * number that is already taken fails with a unique violation.
    */
   commitVersion(input: CommitVersionInput): Promise<CommitVersionResult>;
   /** Sets the final status of a run that is still running. */
@@ -298,6 +303,23 @@ export function createRepo(db: Db): Repo {
       return row ? { version: toVersionDTO(row), files: row.files } : null;
     },
 
+    async listVersions(projectId) {
+      const rows = await db
+        .select({
+          id: versions.id,
+          projectId: versions.projectId,
+          number: versions.number,
+          summary: versions.summary,
+          source: versions.source,
+          issues: versions.issues,
+          createdAt: versions.createdAt,
+        })
+        .from(versions)
+        .where(eq(versions.projectId, projectId))
+        .orderBy(desc(versions.number));
+      return rows.map(toVersionDTO);
+    },
+
     async nextVersionNumber(projectId) {
       const [row] = await db
         .select({ latest: max(versions.number) })
@@ -344,7 +366,19 @@ export function createRepo(db: Db): Repo {
     },
 
     async commitVersion(input) {
-      const { version } = input;
+      const { version, runId, totals } = input;
+      const finishRun =
+        runId && totals
+          ? [
+              finishRunQuery(runId, {
+                status: "succeeded",
+                versionId: version.id,
+                tokensIn: totals.tokensIn,
+                tokensOut: totals.tokensOut,
+                finishedAt: totals.finishedAt,
+              }),
+            ]
+          : [];
       const [versionRows, projectRows] = await db.batch([
         db
           .insert(versions)
@@ -364,13 +398,7 @@ export function createRepo(db: Db): Repo {
           .set({ currentVersionId: version.id, plan: input.plan })
           .where(eq(projects.id, input.projectId))
           .returning(),
-        finishRunQuery(input.runId, {
-          status: "succeeded",
-          versionId: version.id,
-          tokensIn: input.totals.tokensIn,
-          tokensOut: input.totals.tokensOut,
-          finishedAt: input.totals.finishedAt,
-        }),
+        ...finishRun,
         ...input.messages.map((message) => db.insert(messages).values(message)),
       ]);
 
