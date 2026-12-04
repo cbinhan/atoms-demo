@@ -1,0 +1,274 @@
+import type {
+  CommitVersionInput,
+  CommitVersionResult,
+  FinalRunStatus,
+  FinishRunInput,
+  NewMessage,
+  ProjectPatch,
+  Repo,
+  RunTrigger,
+  StartRunInput,
+  StartRunResult,
+  VersionWithFiles,
+} from "@/lib/db/repo";
+import type {
+  ActiveRunDTO,
+  MessageDTO,
+  ProjectDTO,
+  ProjectSummaryDTO,
+  VersionDTO,
+} from "@/lib/sse/events";
+
+/**
+ * In-memory `Repo` with the same rules as the real one: one running run per
+ * project, final statuses only replace `running`, a commit is all or nothing.
+ */
+
+export type FakeRun = {
+  id: string;
+  projectId: string;
+  trigger: RunTrigger;
+  status: "running" | FinalRunStatus;
+  error: string | null;
+  tokensIn: number;
+  tokensOut: number;
+  versionId: string | null;
+  startedAt: Date;
+  finishedAt: Date | null;
+};
+
+type RepoMethod = keyof Repo;
+
+const ZOMBIE_AFTER_MS = 6 * 60 * 1000;
+
+const toDTO = (message: NewMessage): MessageDTO => ({
+  ...message,
+  createdAt: message.createdAt.toISOString(),
+});
+
+export class FakeRepo implements Repo {
+  readonly projects = new Map<string, ProjectDTO & { ownerId: string }>();
+  readonly messages: MessageDTO[] = [];
+  readonly versions = new Map<string, VersionWithFiles>();
+  readonly runs = new Map<string, FakeRun>();
+  /** Names of the methods called, in order. */
+  readonly calls: RepoMethod[] = [];
+
+  private readonly failures = new Map<RepoMethod, Error>();
+  private clock = Date.parse("2026-01-01T00:00:00.000Z");
+
+  /** Makes every later call of `method` reject. */
+  failOn(method: RepoMethod, error: Error = new Error(`fake ${method} failure`)): void {
+    this.failures.set(method, error);
+  }
+
+  private enter(method: RepoMethod): void {
+    this.calls.push(method);
+    const failure = this.failures.get(method);
+    if (failure) throw failure;
+  }
+
+  private touch(project: ProjectDTO): void {
+    this.clock += 1000;
+    project.updatedAt = new Date(this.clock).toISOString();
+  }
+
+  private project(projectId: string): ProjectDTO & { ownerId: string } {
+    const project = this.projects.get(projectId);
+    if (!project) throw new Error("project not found");
+    return project;
+  }
+
+  /** Adds a project directly, optionally with a current version. */
+  seedProject(options: { id?: string; ownerId?: string; title?: string } = {}): ProjectDTO {
+    const now = new Date(this.clock).toISOString();
+    const project = {
+      id: options.id ?? "project-1",
+      ownerId: options.ownerId ?? "owner-1",
+      title: options.title ?? "临时标题",
+      icon: null,
+      plan: null,
+      currentVersionId: null,
+      slug: null,
+      publishedVersionId: null,
+      publishedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.projects.set(project.id, project);
+    return { ...this.strip(project) };
+  }
+
+  seedVersion(projectId: string, files: Record<string, string>, number = 1): VersionDTO {
+    const version: VersionDTO = {
+      id: `seed-version-${number}`,
+      projectId,
+      number,
+      summary: "seed",
+      source: "generate",
+      issues: null,
+      createdAt: new Date(this.clock).toISOString(),
+    };
+    this.versions.set(version.id, { version, files });
+    this.project(projectId).currentVersionId = version.id;
+    return version;
+  }
+
+  private strip(project: ProjectDTO & { ownerId: string }): ProjectDTO {
+    const { ownerId: _ownerId, ...dto } = project;
+    void _ownerId;
+    return structuredClone(dto);
+  }
+
+  async createProject(input: { id: string; ownerId: string; title: string }): Promise<ProjectDTO> {
+    this.enter("createProject");
+    return this.seedProject(input);
+  }
+
+  async listProjects(ownerId: string): Promise<ProjectSummaryDTO[]> {
+    this.enter("listProjects");
+    return [...this.projects.values()]
+      .filter((project) => project.ownerId === ownerId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((project) => ({
+        id: project.id,
+        title: project.title,
+        icon: project.icon,
+        hasVersion: project.currentVersionId !== null,
+        published: project.publishedVersionId !== null,
+        slug: project.slug,
+        updatedAt: project.updatedAt,
+      }));
+  }
+
+  async getProjectForOwner(projectId: string, ownerId: string): Promise<ProjectDTO | null> {
+    this.enter("getProjectForOwner");
+    const project = this.projects.get(projectId);
+    return project && project.ownerId === ownerId ? this.strip(project) : null;
+  }
+
+  async updateProject(projectId: string, patch: ProjectPatch): Promise<ProjectDTO> {
+    this.enter("updateProject");
+    const project = this.project(projectId);
+    Object.assign(project, structuredClone(patch));
+    this.touch(project);
+    return this.strip(project);
+  }
+
+  async listMessages(projectId: string): Promise<MessageDTO[]> {
+    this.enter("listMessages");
+    return this.messages
+      .filter((message) => message.projectId === projectId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((message) => structuredClone(message));
+  }
+
+  async insertMessage(message: NewMessage): Promise<MessageDTO> {
+    this.enter("insertMessage");
+    const dto = toDTO(message);
+    this.messages.push(structuredClone(dto));
+    return dto;
+  }
+
+  async getVersion(projectId: string, versionId: string): Promise<VersionWithFiles | null> {
+    this.enter("getVersion");
+    const found = this.versions.get(versionId);
+    return found && found.version.projectId === projectId ? structuredClone(found) : null;
+  }
+
+  async nextVersionNumber(projectId: string): Promise<number> {
+    this.enter("nextVersionNumber");
+    let latest = 0;
+    for (const { version } of this.versions.values()) {
+      if (version.projectId === projectId) latest = Math.max(latest, version.number);
+    }
+    return latest + 1;
+  }
+
+  async getActiveRun(projectId: string, now: Date): Promise<ActiveRunDTO | null> {
+    this.enter("getActiveRun");
+    for (const run of this.runs.values()) {
+      const fresh = now.getTime() - run.startedAt.getTime() < ZOMBIE_AFTER_MS;
+      if (run.projectId === projectId && run.status === "running" && fresh) {
+        return { id: run.id, startedAt: run.startedAt.toISOString() };
+      }
+    }
+    return null;
+  }
+
+  async startRun(input: StartRunInput): Promise<StartRunResult> {
+    this.enter("startRun");
+    for (const run of this.runs.values()) {
+      if (run.projectId !== input.projectId || run.status !== "running") continue;
+      if (input.now.getTime() - run.startedAt.getTime() < ZOMBIE_AFTER_MS) {
+        return { ok: false, reason: "busy" };
+      }
+      run.status = "failed";
+      run.error = "no result within 6 minutes";
+      run.finishedAt = input.now;
+    }
+    this.runs.set(input.runId, {
+      id: input.runId,
+      projectId: input.projectId,
+      trigger: input.trigger,
+      status: "running",
+      error: null,
+      tokensIn: 0,
+      tokensOut: 0,
+      versionId: null,
+      startedAt: input.now,
+      finishedAt: null,
+    });
+    if (!input.userMessage) return { ok: true, userMessage: null };
+    const dto = toDTO(input.userMessage);
+    this.messages.push(structuredClone(dto));
+    return { ok: true, userMessage: dto };
+  }
+
+  async commitVersion(input: CommitVersionInput): Promise<CommitVersionResult> {
+    this.enter("commitVersion");
+    const project = this.project(input.projectId);
+    const version: VersionDTO = {
+      id: input.version.id,
+      projectId: input.projectId,
+      number: input.version.number,
+      summary: input.version.summary,
+      source: input.version.source,
+      issues: input.version.issues,
+      createdAt: input.version.createdAt.toISOString(),
+    };
+    this.versions.set(version.id, structuredClone({ version, files: input.version.files }));
+    project.currentVersionId = version.id;
+    project.plan = structuredClone(input.plan);
+    this.touch(project);
+
+    const stored = input.messages.map(toDTO);
+    this.messages.push(...structuredClone(stored));
+
+    const run = this.runs.get(input.runId);
+    if (run?.status === "running") {
+      run.status = "succeeded";
+      run.versionId = version.id;
+      run.tokensIn = input.totals.tokensIn;
+      run.tokensOut = input.totals.tokensOut;
+      run.finishedAt = input.totals.finishedAt;
+    }
+    return { version, project: this.strip(project), messages: stored };
+  }
+
+  async finishRun(runId: string, input: FinishRunInput): Promise<MessageDTO | null> {
+    this.enter("finishRun");
+    const run = this.runs.get(runId);
+    if (run?.status === "running") {
+      run.status = input.status;
+      run.error = input.error ?? null;
+      run.tokensIn = input.tokensIn;
+      run.tokensOut = input.tokensOut;
+      run.finishedAt = input.finishedAt;
+    }
+    if (!input.message) return null;
+    const dto = toDTO(input.message);
+    this.messages.push(structuredClone(dto));
+    return dto;
+  }
+}

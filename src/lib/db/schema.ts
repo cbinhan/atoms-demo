@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   index,
   integer,
@@ -6,14 +7,20 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+
+import type { ProjectPlan } from "@/lib/agents/schemas";
+import type { Issue } from "@/lib/runtime/bridge-messages";
+import type { ActivityStep, MessageData, MessageMeta } from "@/lib/sse/events";
 
 /**
  * Data model (SPEC §3). Enum-like columns are plain `text` typed in TS, so
  * adding a value later needs no Postgres enum migration.
  *
- * jsonb columns are left untyped until their zod schemas exist (SPEC §5.2).
+ * jsonb columns are typed with `$type`, which is compile-time only: the
+ * database does not check their shape.
  */
 
 export const MESSAGE_ROLES = ["user", "agent", "system"] as const;
@@ -32,7 +39,7 @@ export const projects = pgTable(
     ownerId: text("owner_id").notNull(),
     title: text("title").notNull().default(""),
     icon: text("icon"),
-    plan: jsonb("plan"),
+    plan: jsonb("plan").$type<ProjectPlan>(),
     // No FK to versions: projects <-> versions would be a circular reference.
     // "Both ids belong to this project" (SPEC §3) is enforced in the repo layer.
     currentVersionId: uuid("current_version_id"),
@@ -60,9 +67,9 @@ export const messages = pgTable(
     agent: text("agent", { enum: AGENT_NAMES }),
     kind: text("kind", { enum: MESSAGE_KINDS }).notNull(),
     content: text("content").notNull().default(""),
-    data: jsonb("data"),
-    steps: jsonb("steps"),
-    meta: jsonb("meta"),
+    data: jsonb("data").$type<MessageData>(),
+    steps: jsonb("steps").$type<ActivityStep[]>(),
+    meta: jsonb("meta").$type<MessageMeta>(),
     createdAt: timestamptz("created_at").notNull().defaultNow(),
   },
   (t) => [index("messages_project_id_created_at_idx").on(t.projectId, t.createdAt)],
@@ -79,7 +86,7 @@ export const versions = pgTable(
     files: jsonb("files").$type<Record<string, string>>().notNull(),
     summary: text("summary").notNull().default(""),
     source: text("source", { enum: VERSION_SOURCES }).notNull(),
-    issues: jsonb("issues"),
+    issues: jsonb("issues").$type<Issue[]>(),
     createdAt: timestamptz("created_at").notNull().defaultNow(),
   },
   (t) => [unique("versions_project_id_number_unique").on(t.projectId, t.number)],
@@ -106,6 +113,11 @@ export const runs = pgTable(
   (t) => [
     index("runs_owner_id_started_at_idx").on(t.ownerId, t.startedAt),
     index("runs_ip_hash_started_at_idx").on(t.ipHash, t.startedAt),
+    // At most one running run per project (SPEC §3): a second insert fails
+    // with a unique violation, which the repo reports as "busy".
+    uniqueIndex("runs_one_running_per_project_idx")
+      .on(t.projectId)
+      .where(sql`${t.status} = 'running'`),
   ],
 );
 

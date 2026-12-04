@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "runs_one_running_per_project_idx" ON "runs" USING btree ("project_id") WHERE "runs"."status" = 'running';

@@ -1,0 +1,407 @@
+import "server-only";
+
+import { and, asc, desc, eq, gt, lt, max } from "drizzle-orm";
+
+import type { ProjectPlan } from "@/lib/agents/schemas";
+import { getDb, type Db } from "@/lib/db/client";
+import {
+  messages,
+  projects,
+  runs,
+  versions,
+  type Message,
+  type Project,
+  type Version,
+} from "@/lib/db/schema";
+import type { Issue } from "@/lib/runtime/bridge-messages";
+import type {
+  ActiveRunDTO,
+  ActivityStep,
+  AgentName,
+  MessageData,
+  MessageDTO,
+  MessageKind,
+  MessageMeta,
+  MessageRole,
+  ProjectDTO,
+  ProjectSummaryDTO,
+  VersionDTO,
+  VersionSource,
+} from "@/lib/sse/events";
+
+/**
+ * Data access (SPEC §3). Everything above this layer works with DTOs: dates
+ * are ISO strings and internal columns (`owner_id`, `ip_hash`) never leave.
+ *
+ * Ids and message timestamps come from the caller. Ids, so that the id
+ * announced in `agent.started` is the id that gets stored. Timestamps,
+ * because all statements of one batch share the database's `now()`, which
+ * would leave messages written together without an order.
+ */
+
+/** A run still `running` after this long is dead (SPEC §3). */
+export const ZOMBIE_RUN_AFTER_MS = 6 * 60 * 1000;
+
+const MAX_LISTED_PROJECTS = 100;
+
+export type NewMessage = {
+  id: string;
+  projectId: string;
+  runId: string | null;
+  role: MessageRole;
+  agent: AgentName | null;
+  kind: MessageKind;
+  content: string;
+  data: MessageData | null;
+  steps: ActivityStep[] | null;
+  meta: MessageMeta | null;
+  createdAt: Date;
+};
+
+export type ProjectPatch = {
+  title?: string;
+  icon?: string | null;
+  plan?: ProjectPlan;
+};
+
+export type VersionWithFiles = { version: VersionDTO; files: Record<string, string> };
+
+export type RunTrigger = "message" | "fix";
+export type FinalRunStatus = "succeeded" | "failed" | "cancelled";
+
+export type StartRunInput = {
+  runId: string;
+  projectId: string;
+  ownerId: string;
+  ipHash: string;
+  trigger: RunTrigger;
+  /** Stored together with the run; null for a run without a user message. */
+  userMessage: NewMessage | null;
+  now: Date;
+};
+
+export type StartRunResult =
+  | { ok: true; userMessage: MessageDTO | null }
+  /** The project already has a running run. */
+  | { ok: false; reason: "busy" };
+
+export type RunTotals = { tokensIn: number; tokensOut: number; finishedAt: Date };
+
+export type CommitVersionInput = {
+  runId: string;
+  projectId: string;
+  version: {
+    id: string;
+    /** From `nextVersionNumber`. */
+    number: number;
+    files: Record<string, string>;
+    summary: string;
+    source: VersionSource;
+    issues: Issue[] | null;
+    createdAt: Date;
+  };
+  plan: ProjectPlan;
+  /** Alex's message and the version card. */
+  messages: NewMessage[];
+  totals: RunTotals;
+};
+
+export type CommitVersionResult = {
+  version: VersionDTO;
+  project: ProjectDTO;
+  messages: MessageDTO[];
+};
+
+export type FinishRunInput = RunTotals & {
+  status: FinalRunStatus;
+  error?: string | null;
+  /** A system message stored with the final status (error card, "stopped"). */
+  message?: NewMessage | null;
+};
+
+export interface Repo {
+  createProject(input: { id: string; ownerId: string; title: string }): Promise<ProjectDTO>;
+  listProjects(ownerId: string): Promise<ProjectSummaryDTO[]>;
+  /** Null when the project does not exist or belongs to someone else. */
+  getProjectForOwner(projectId: string, ownerId: string): Promise<ProjectDTO | null>;
+  updateProject(projectId: string, patch: ProjectPatch): Promise<ProjectDTO>;
+
+  listMessages(projectId: string): Promise<MessageDTO[]>;
+  insertMessage(message: NewMessage): Promise<MessageDTO>;
+
+  /** Null unless the version belongs to the project. */
+  getVersion(projectId: string, versionId: string): Promise<VersionWithFiles | null>;
+  nextVersionNumber(projectId: string): Promise<number>;
+
+  getActiveRun(projectId: string, now: Date): Promise<ActiveRunDTO | null>;
+  /** Creates the run and stores the user's message, unless one is running. */
+  startRun(input: StartRunInput): Promise<StartRunResult>;
+  /**
+   * Stores a new version, makes it current, stores the messages that announce
+   * it and marks the run succeeded, all or nothing.
+   */
+  commitVersion(input: CommitVersionInput): Promise<CommitVersionResult>;
+  /** Sets the final status of a run that is still running. */
+  finishRun(runId: string, input: FinishRunInput): Promise<MessageDTO | null>;
+}
+
+// ---------------------------------------------------------------------------
+// Row → DTO
+// ---------------------------------------------------------------------------
+
+export function toProjectDTO(row: Project): ProjectDTO {
+  return {
+    id: row.id,
+    title: row.title,
+    icon: row.icon,
+    plan: row.plan,
+    currentVersionId: row.currentVersionId,
+    slug: row.slug,
+    publishedVersionId: row.publishedVersionId,
+    publishedAt: row.publishedAt ? row.publishedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export function toMessageDTO(row: Message | NewMessage): MessageDTO {
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    runId: row.runId,
+    role: row.role,
+    agent: row.agent,
+    kind: row.kind,
+    content: row.content,
+    data: row.data,
+    steps: row.steps,
+    meta: row.meta,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toVersionDTO(row: Omit<Version, "files">): VersionDTO {
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    number: row.number,
+    summary: row.summary,
+    source: row.source,
+    issues: row.issues,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/** Postgres unique violation, wherever the driver or Drizzle put the code. */
+export function isUniqueViolation(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && typeof current === "object" && current !== null; depth++) {
+    if ((current as { code?: unknown }).code === "23505") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Drizzle implementation
+// ---------------------------------------------------------------------------
+
+export function createRepo(db: Db): Repo {
+  const requireRow = <T>(row: T | undefined, what: string): T => {
+    if (row === undefined) throw new Error(`${what} not found`);
+    return row;
+  };
+
+  const getActiveRun = async (projectId: string, now: Date): Promise<ActiveRunDTO | null> => {
+    const cutoff = new Date(now.getTime() - ZOMBIE_RUN_AFTER_MS);
+    const [row] = await db
+      .select({ id: runs.id, startedAt: runs.startedAt })
+      .from(runs)
+      .where(and(eq(runs.projectId, projectId), eq(runs.status, "running"), gt(runs.startedAt, cutoff)))
+      .limit(1);
+    return row ? { id: row.id, startedAt: row.startedAt.toISOString() } : null;
+  };
+
+  /** Applies only while the run is still running, so a late writer cannot undo a final status. */
+  const finishRunQuery = (runId: string, values: Partial<typeof runs.$inferInsert>) =>
+    db
+      .update(runs)
+      .set(values)
+      .where(and(eq(runs.id, runId), eq(runs.status, "running")));
+
+  return {
+    async createProject({ id, ownerId, title }) {
+      const [row] = await db.insert(projects).values({ id, ownerId, title }).returning();
+      return toProjectDTO(requireRow(row, "project"));
+    },
+
+    async listProjects(ownerId) {
+      const rows = await db
+        .select({
+          id: projects.id,
+          title: projects.title,
+          icon: projects.icon,
+          currentVersionId: projects.currentVersionId,
+          publishedVersionId: projects.publishedVersionId,
+          slug: projects.slug,
+          updatedAt: projects.updatedAt,
+        })
+        .from(projects)
+        .where(eq(projects.ownerId, ownerId))
+        .orderBy(desc(projects.updatedAt))
+        .limit(MAX_LISTED_PROJECTS);
+      return rows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        icon: row.icon,
+        hasVersion: row.currentVersionId !== null,
+        published: row.publishedVersionId !== null,
+        slug: row.slug,
+        updatedAt: row.updatedAt.toISOString(),
+      }));
+    },
+
+    async getProjectForOwner(projectId, ownerId) {
+      const [row] = await db
+        .select()
+        .from(projects)
+        .where(and(eq(projects.id, projectId), eq(projects.ownerId, ownerId)))
+        .limit(1);
+      return row ? toProjectDTO(row) : null;
+    },
+
+    async updateProject(projectId, patch) {
+      const [row] = await db.update(projects).set(patch).where(eq(projects.id, projectId)).returning();
+      return toProjectDTO(requireRow(row, "project"));
+    },
+
+    async listMessages(projectId) {
+      const rows = await db
+        .select()
+        .from(messages)
+        .where(eq(messages.projectId, projectId))
+        .orderBy(asc(messages.createdAt), asc(messages.id));
+      return rows.map(toMessageDTO);
+    },
+
+    async insertMessage(message) {
+      await db.insert(messages).values(message);
+      return toMessageDTO(message);
+    },
+
+    async getVersion(projectId, versionId) {
+      const [row] = await db
+        .select()
+        .from(versions)
+        .where(and(eq(versions.id, versionId), eq(versions.projectId, projectId)))
+        .limit(1);
+      return row ? { version: toVersionDTO(row), files: row.files } : null;
+    },
+
+    async nextVersionNumber(projectId) {
+      const [row] = await db
+        .select({ latest: max(versions.number) })
+        .from(versions)
+        .where(eq(versions.projectId, projectId));
+      return (row?.latest ?? 0) + 1;
+    },
+
+    getActiveRun,
+
+    async startRun(input) {
+      if (await getActiveRun(input.projectId, input.now)) return { ok: false, reason: "busy" };
+
+      const cutoff = new Date(input.now.getTime() - ZOMBIE_RUN_AFTER_MS);
+      const clearZombies = db
+        .update(runs)
+        .set({ status: "failed", error: "no result within 6 minutes", finishedAt: input.now })
+        .where(
+          and(eq(runs.projectId, input.projectId), eq(runs.status, "running"), lt(runs.startedAt, cutoff)),
+        );
+      const insertRun = db.insert(runs).values({
+        id: input.runId,
+        projectId: input.projectId,
+        ownerId: input.ownerId,
+        ipHash: input.ipHash,
+        trigger: input.trigger,
+        status: "running",
+        startedAt: input.now,
+      });
+
+      try {
+        if (input.userMessage) {
+          await db.batch([clearZombies, insertRun, db.insert(messages).values(input.userMessage)]);
+        } else {
+          await db.batch([clearZombies, insertRun]);
+        }
+      } catch (error) {
+        // Lost a race with another request: the partial unique index on
+        // running runs rejected the insert.
+        if (isUniqueViolation(error)) return { ok: false, reason: "busy" };
+        throw error;
+      }
+      return { ok: true, userMessage: input.userMessage ? toMessageDTO(input.userMessage) : null };
+    },
+
+    async commitVersion(input) {
+      const { version } = input;
+      const [versionRows, projectRows] = await db.batch([
+        db
+          .insert(versions)
+          .values({
+            id: version.id,
+            projectId: input.projectId,
+            number: version.number,
+            files: version.files,
+            summary: version.summary,
+            source: version.source,
+            issues: version.issues,
+            createdAt: version.createdAt,
+          })
+          .returning(),
+        db
+          .update(projects)
+          .set({ currentVersionId: version.id, plan: input.plan })
+          .where(eq(projects.id, input.projectId))
+          .returning(),
+        finishRunQuery(input.runId, {
+          status: "succeeded",
+          versionId: version.id,
+          tokensIn: input.totals.tokensIn,
+          tokensOut: input.totals.tokensOut,
+          finishedAt: input.totals.finishedAt,
+        }),
+        ...input.messages.map((message) => db.insert(messages).values(message)),
+      ]);
+
+      return {
+        version: toVersionDTO(requireRow(versionRows[0], "version")),
+        project: toProjectDTO(requireRow(projectRows[0], "project")),
+        messages: input.messages.map(toMessageDTO),
+      };
+    },
+
+    async finishRun(runId, input) {
+      const update = finishRunQuery(runId, {
+        status: input.status,
+        error: input.error ?? null,
+        tokensIn: input.tokensIn,
+        tokensOut: input.tokensOut,
+        finishedAt: input.finishedAt,
+      });
+      if (input.message) {
+        await db.batch([update, db.insert(messages).values(input.message)]);
+        return toMessageDTO(input.message);
+      }
+      await update;
+      return null;
+    },
+  };
+}
+
+let cached: Repo | undefined;
+
+export function getRepo(): Repo {
+  cached ??= createRepo(getDb());
+  return cached;
+}
