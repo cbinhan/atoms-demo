@@ -1,0 +1,596 @@
+# Atoms Demo 技术规格（精简版）
+
+> 本文是实现的唯一事实来源。所有设计只围绕笔试的核心要求（§0.1）；不在本文范围内的功能一律不做。
+> 实现中发现遗漏或矛盾：先在 `docs/PROGRESS.md` 记录并向我确认，再同步修改本文和代码。
+
+---
+
+## §0 目标与范围
+
+### §0.1 核心要求与对应设计
+
+| 笔试要求 | 本项目的做法 | Step |
+|---|---|---|
+| 以智能体驱动的方式生成代码（应用） | Mike（Team Leader）理解需求、制定计划并交给 Alex（工程师）。Alex 流式写出多文件前端应用，自检发现问题时自动修复一轮 | 3 |
+| 生成的应用以可视化网页展示 | 沙箱 iframe 实时预览，可直接操作；同时可查看生成的代码 | 2、3 |
+| 具备真实交互（而非纯静态展示） | 对话驱动生成与修改、停止、版本恢复、一键修复、发布；生成的应用本身也能操作 | 3、4、5 |
+| 具备数据持久化 | 平台数据（项目、对话、版本）存 Neon Postgres；生成应用自己用 localStorage 存的数据，由平台按项目自动保存 | 1、2、3 |
+| 基本使用流程（初始化 / 核心主流程） | 首页一句话创建项目 → 生成 v1 → 对话迭代出 v2、v3 → 查看或恢复历史版本 | 3、4 |
+| 至少一个延展或衍生能力 | 一键发布为公开链接 `/p/<slug>`，任何人免注册使用，可更新、可下线；运行错误一键修复 | 4、5 |
+| 可测试的在线链接，无需注册 | Vercel + 自定义域名；匿名 cookie 识别身份 | 1、6 |
+| 实际可用的功能，而不是 PoC | 限流与预算保护、出错可恢复、用真实模型生成并发布的示例应用 | 6、7 |
+
+### §0.2 参考的 Atoms 流程（help.atoms.dev）
+
+只复刻流程与能力，不追求视觉一致：
+
+- 首页用一个大输入框描述需求，然后进入项目。
+- 项目聊天：
+  - Team Leader 把需求整理成 brief，交给工程师；
+  - 每条 agent 回复都带可展开的工作步骤；
+  - 任务完成后出现版本卡片；
+  - 后续只说要改什么，在现有项目上生成新版本；
+  - 可以中途停止。
+- 预览：生成完成后可以直接使用应用，可以刷新。
+- 运行出错：显示问题，点一下让 agent 修复（对应 Atoms 的 Issue Report → Resolve）。
+- 版本：查看历史版本，可以恢复。
+- 发布：得到公开网址，可以更新、可以下线。
+
+### §0.3 明确不做
+
+- 视觉还原 Atoms、动效打磨、深色模式。
+- 注册登录、团队协作、计费。
+- Emma、Bob 等更多角色；Race Mode；执行前计划确认；可视化点选编辑；Atoms Cloud 式后端；Discover 广场与 Remix。
+- 需要 npm 或构建工具链的生成项目（React/Vite 工程）。
+- E2E 测试套件、CI、生成质量评测。核心纯逻辑的单测仍然要写，见 §11。
+
+---
+
+## §1 用户流程与页面（只规定功能，不规定视觉）
+
+### §1.1 主流程
+
+1. 首页输入一句话（或点一个示例）→ `POST /api/projects` 创建项目 → 跳转工作区，自动开始第一次生成。
+2. Mike 产出计划（标题、需求清单、文件规划、给 Alex 的 brief）→ 聊天里显示计划卡片。
+3. Alex 流式写文件（在代码 Tab 能看到文件逐个出现）→ 自检 → 有问题自动修一轮 → 创建 v1 → 预览刷新。
+4. 用户继续发消息：Mike 判断这是提问（直接回答，不改代码）还是修改（交给 Alex，产出新版本）。
+5. 在版本 Tab 查看任意历史版本（只读），可以把它恢复成一个新版本。
+6. 预览运行报错时，预览下方出现问题条，点“让 Alex 修复”即可发起修复。
+7. 发布：生成公开链接 `/p/<slug>`；有新版本时可以“更新发布”；可以下线。
+8. 首页“我的项目”列出当前浏览器创建过的项目。刷新或重开浏览器后，所有内容都还在。
+
+### §1.2 页面
+
+| 路由 | 内容 |
+|---|---|
+| `/` | 输入框和发送按钮；4–6 个示例需求；我的项目（标题、更新时间、是否已发布）；一句说明：无需注册，项目保存在当前浏览器 |
+| `/project/[id]` | 左侧聊天：消息流 + 输入框（发送/停止）。右侧 Tab：预览 / 代码 / 版本。顶栏：标题、当前版本号、发布按钮（弹层内有发布或更新、复制链接、打开、下线）。非所有者访问时显示“这个项目仅创建者可见” |
+| `/p/[slug]` | 全屏运行已发布版本；右下角一个小标签“由 Atoms Demo 生成”，链接回首页；不存在或已下线时显示 404 |
+
+聊天中的消息类型：
+
+- 用户消息。
+- Mike 的计划卡片：需求清单 + 文件规划。
+- Mike 的回答。
+- Alex 的消息：说明文字 + 可折叠的步骤列表（写入文件、自检、修复），底部显示耗时和 tokens。
+- 版本卡片：版本号 + 摘要，带“查看”“恢复”。
+- 错误卡片：失败原因 + 重试。
+
+预览 Tab 的工具栏只有“刷新”和“清空应用数据”。还没有版本时，显示进度文字，例如“Alex 正在写 js/app.js…”。
+
+代码 Tab：左边文件列表，右边只读代码视图；生成过程中自动选中正在写的文件。
+
+小屏（宽度 < 768px）时改成单栏，顶部用切换按钮在“对话”和“预览”之间切换，保证手机上也能走完主流程。
+
+---
+
+## §2 技术栈、目录与环境变量
+
+### §2.1 技术栈
+
+| 层 | 选型 |
+|---|---|
+| 框架 | Next.js（App Router，最新稳定版）+ React + TypeScript strict。路由参数、middleware/proxy 等 API 以已安装版本的文档为准 |
+| UI | Tailwind CSS + shadcn/ui（只用基础组件）+ lucide-react |
+| 客户端状态 | Zustand |
+| 代码视图 | CodeMirror 6（`@uiw/react-codemirror`，只读，动态 import） |
+| Markdown | react-markdown，禁止渲染原始 HTML |
+| LLM | Vercel AI SDK（`ai`）+ OpenRouter。优先用 `@openrouter/ai-sdk-provider`；和已安装的 `ai` 版本不兼容时，改用 `@ai-sdk/openai-compatible` 指向 OpenRouter |
+| 校验 | zod |
+| 数据库 | Neon Postgres + Drizzle ORM（neon-http 驱动） |
+| JS 语法检查 | acorn |
+| 测试 | Vitest |
+| 部署 | Vercel + 自定义域名。Hobby 计划下函数最长运行 300 秒 |
+
+### §2.2 目录
+
+```
+src/
+  app/          page.tsx  project/[id]/page.tsx  p/[slug]/page.tsx  dev/runtime-lab/page.tsx  api/…
+  components/   ui/（shadcn） chat/ workspace/ preview/（preview-frame.tsx） common/
+  hooks/        use-run.ts  use-preview-bridge.ts
+  stores/       workspace-store.ts
+  lib/
+    env.ts  identity.ts  ratelimit.ts  slug.ts
+    db/         schema.ts  client.ts  repo.ts
+    llm/        provider.ts  models.ts  structured.ts  mock.ts
+    agents/     orchestrator.ts  mike.ts  alex.ts  schemas.ts  plan.ts  prompts/
+    context/    builder.ts
+    protocol/   file-stream-parser.ts  apply-changes.ts
+    runtime/    contract.ts  assemble.ts  bridge.ts  bridge-messages.ts  static-check.ts
+    sse/        events.ts  server.ts  client.ts
+  middleware.ts（新版 Next.js 中可能叫 proxy.ts）
+public/vendor/  生成应用可用的第三方库（脚本复制，提交进仓库）
+scripts/        copy-vendor.mjs
+tests/unit/
+docs/
+```
+
+### §2.3 环境变量
+
+由 `src/lib/env.ts` 用 zod 校验，只在服务端读取。`.env.example` 要和下表保持一致。
+
+| 变量 | 必填 | 默认 | 说明 |
+|---|---|---|---|
+| `DATABASE_URL` | 是 | | 本地用 Neon dev 分支；线上用 main 分支（Neon 默认分支，本项目中名为 `production`） |
+| `OPENROUTER_API_KEY` | `MOCK_LLM≠1` 时必填 | | |
+| `LLM_BASE_URL` | 否 | `https://openrouter.ai/api/v1` | |
+| `MODEL_ENGINEER` | 否 | `anthropic/claude-sonnet-5.5` | Alex 用 |
+| `MODEL_PLANNER` | 否 | `anthropic/claude-haiku-5.5` | Mike 用 |
+| `MOCK_LLM` | 否 | `0` | 设为 `1` 时用本地 mock，不调用真实模型 |
+| `APP_URL` | 否 | `http://localhost:3000` | |
+| `IP_HASH_SALT` | 是 | | IP 哈希的盐 |
+| `RATE_LIMIT_RUNS_PER_DAY` | 否 | `30` | 每个匿名 ID 每天可发起的 run 数 |
+| `RATE_LIMIT_RUNS_PER_IP_PER_DAY` | 否 | `60` | 每个 IP 每天可发起的 run 数 |
+| `GLOBAL_DAILY_TOKEN_BUDGET` | 否 | `3000000` | 全站每天的 token 上限 |
+
+---
+
+## §3 数据模型（Drizzle + Postgres）
+
+**projects**
+
+- 字段：`id uuid pk`、`owner_id text`（建索引）、`title text`、`icon text`、`plan jsonb`（`ProjectPlan`，见 §5.2）、`current_version_id uuid`、`slug text unique`、`published_version_id uuid`、`published_at`、`created_at`、`updated_at`
+
+**messages**
+
+- 字段：`id`、`project_id`（外键，级联删除）、`run_id`、`role`（user / agent / system）、`agent`（mike / alex / null）、`kind`（text / plan / code / version / error）、`content text`、`data jsonb`、`steps jsonb`（`ActivityStep[]`）、`meta jsonb`（model、durationMs、tokensIn、tokensOut）、`created_at`
+- 索引：`(project_id, created_at)`
+
+**versions**
+
+- 字段：`id`、`project_id`（外键，级联删除）、`number int`、`files jsonb`（`Record<path, content>`）、`summary text`、`source`（generate / edit / fix / restore）、`issues jsonb`（自检后仍遗留的问题，可空）、`created_at`
+- 约束：`(project_id, number)` 唯一
+
+**runs**
+
+- 字段：`id`、`project_id`（外键，级联删除）、`owner_id`、`ip_hash`、`trigger`（message / fix）、`status`（running / succeeded / failed / cancelled）、`error`、`tokens_in`、`tokens_out`、`version_id`、`started_at`、`finished_at`
+- 索引：`(owner_id, started_at)`、`(ip_hash, started_at)`
+
+**不变量**
+
+- 同一个项目同一时间最多只有一个 running 的 run。超过 6 分钟仍是 running 的视为僵尸，标记为 failed。
+- 版本只增不删。恢复的做法是把旧快照复制成一个新版本。
+- `current_version_id` 和 `published_version_id` 必须属于同一个项目。这两列不设外键（和 versions 互相引用会形成循环外键），由 repo 层保证；`messages.run_id`、`runs.version_id` 同样不设外键。
+
+## §4 匿名身份与权限
+
+- middleware 给首次访问者设置 cookie `atoms_aid`：UUID v4，httpOnly，`sameSite=lax`，生产环境加 `secure`，有效期 1 年。
+- `getOwnerId()` 读取这个 cookie。`getIpHash()` 取 `x-forwarded-for` 的第一段，存 `sha256(salt + ip)`，不存原始 IP。
+- 写操作（发起 run、恢复、发布、下线）要求 `project.owner_id === aid`，否则返回 404，不暴露项目是否存在。
+- 非所有者只能通过 `/p/<slug>` 访问已发布的版本。
+
+---
+
+## §5 Agent 设计
+
+### §5.1 角色
+
+| Agent | 职责 | 模型 | 输出 |
+|---|---|---|---|
+| Mike（Team Leader） | 理解本轮请求。新项目时起名、列需求、规划文件；之后判断是提问还是修改；给 Alex 写 brief | `MODEL_PLANNER` | `MikeDecision`（结构化） |
+| Alex（工程师） | 按协议写或改文件；修复自检问题和运行错误 | `MODEL_ENGINEER` | 文件协议流（§7） |
+| 自检（不调用 LLM） | 检查语法和文件引用 | — | `CheckResult`（§8.5） |
+
+### §5.2 结构化类型（zod，放在 `agents/schemas.ts`）
+
+```ts
+type MikeDecision = {
+  intent: 'create' | 'edit' | 'question';
+  reply: string;              // 给用户看的话：question 时是答案，其他情况是一两句安排说明
+  brief: string;              // 给 Alex 的任务（2–5 句）；question 时为空字符串
+  title?: string;             // create：≤12 字
+  icon?: string;              // create：一个 emoji
+  requirements: string[];     // create：3–8 条；edit：本轮新增或变化的需求，可以为空
+  files?: Array<{ path: string; purpose: string }>;  // create：文件规划
+  targetFiles?: string[];     // edit：可能要改的文件
+};
+
+type ProjectPlan = {          // 存在 projects.plan 里
+  requirements: Array<{ id: string; text: string }>;  // id 依次为 R1、R2…，最多 40 条
+  files: Array<{ path: string; purpose: string }>;
+};
+```
+
+- `agents/plan.ts` 中的 `mergePlan(plan, decision, fileChanges)` 是纯函数，要写单测。它负责：
+  - 分配需求 id；
+  - 对需求去重；
+  - 同步 Alex 新增或删除的文件（新增文件的 purpose 为空）。
+- 结构化输出优先用 AI SDK 的对象生成 API。模型不支持时，退化为“只输出 JSON → zod 校验 → 失败后带着错误信息重试一次”。这部分封装在 `llm/structured.ts`。
+
+### §5.3 编排流程（`agents/orchestrator.ts`）
+
+orchestrator 通过依赖注入接收 `llm`、`repo`、`emit`，这样可以用 fake 做单测。
+
+```text
+如果 trigger == 'fix'：
+    跳过 Mike，由 issues 生成 brief
+否则：
+    decision = Mike(context)
+    如果项目还没有版本：强制 intent = create
+    create   → 写入 title、icon、plan，发送 project.updated
+    edit     → 用 mergePlan 合并新需求
+    question → 展示 reply，然后结束，不产出版本
+
+Alex(context) → 流式解析 → applyChanges → staticCheck
+    如果有错误且本次 run 还没修过 → Alex 修复一轮 → 再 applyChanges → 再 staticCheck
+    创建版本。仍有错误也照常创建，把问题存进 versions.issues，并在聊天里提示
+    更新 current_version_id，发送 version.created
+    用 mergePlan 同步文件变化
+```
+
+### §5.4 上下文
+
+`context/builder.ts` 是构建上下文的唯一入口。不把完整聊天记录交给模型。
+
+| 组成部分 | Mike | Alex | 修复 |
+|---|---|---|---|
+| 角色 prompt | ✓ | ✓ | ✓ |
+| 运行时契约（§8.1） | | ✓ | ✓ |
+| plan（需求 + 文件职责） | ✓ | ✓ | ✓ |
+| 文件清单（路径 + 大小） | ✓ | ✓ | ✓ |
+| 文件全文 | | ✓ | 出错文件 + `index.html` |
+| 最近 3 轮摘要（用户原话截断到 500 字 + Alex 的 summary） | ✓ | ✓ | |
+| 本轮任务（用户消息 / brief / issues） | ✓ | ✓ | ✓ |
+
+Alex 的“文件全文”：总量在约 40k tokens 以内时放全部文件；超过时只放 `targetFiles`、`index.html` 和它们引用的文件。token 用 `ceil(字符数 / 3)` 粗略估算。
+
+### §5.5 Prompt 初稿
+
+放在 `agents/prompts/`，可以优化，但要保留以下要点。
+
+**Mike**
+
+```text
+你是 Mike，Atoms Demo 团队的 Team Leader。理解用户这一轮的请求，判断要不要写代码，并把任务交代给工程师 Alex。只输出符合 MikeDecision schema 的 JSON。
+- 项目还没有版本 → intent=create：起一个 ≤12 字的中文名和一个 emoji；列出 3–8 条可验证的功能需求（第一版聚焦核心价值，宁少勿滥）；按运行时约束规划 3–8 个文件及其职责；在 brief 里写清楚要做什么。
+- 要改功能、样式、文案或修 bug → intent=edit：requirements 只写新增或变化的需求；targetFiles 对照文件清单列出可能要改的文件；brief 提醒必须保留的既有需求。
+- 只是提问、不需要改代码 → intent=question：在 reply 里用 2–6 句话直接回答，brief 留空。
+reply 使用用户的语言，用一两句话说明你的安排；intent=question 时 reply 就是答案。
+```
+
+**Alex**
+
+```text
+你是 Alex，Atoms Demo 团队的资深前端工程师，负责产出能直接在浏览器里运行的纯前端应用。
+
+# 输出格式（必须严格遵守）
+- 只输出以下标签，标签之外不要写任何内容（最开头可以有一句话说明你要做什么）：
+  <file path="相对路径">完整文件内容</file>
+  <delete path="相对路径" />
+  <summary>一到三句话说明本次改动</summary>
+- 文件内容是原始代码：不要用 ``` 包裹，不要转义。代码中不得出现字面量 "</file>"，需要时用字符串拼接。
+- 新建项目时输出全部文件；修改项目时只输出需要改动的文件，每个文件都给出完整内容。
+- <summary> 必须是最后一个标签。
+
+# 运行时约束
+{RUNTIME_CONTRACT}
+
+# 质量要求
+- 功能真实可用：每个按钮、表单都要有实际行为。首次打开且本地存储为空时，写入合理的示例数据。
+- 界面整洁、留白充足，使用 Tailwind 工具类；要有空状态和操作反馈；移动端宽度（390px）下不能出现横向滚动。
+- 文案语言跟随用户需求的语言（默认简体中文），不要用 lorem ipsum。图标用 lucide；不引用外部图片。
+- 读取本地存储时要容错：解析失败或数据结构不对时，回退到默认数据。
+
+# 修复问题时
+- 只修复给出的问题及其直接原因，不要顺手重写其他部分。问题位置的格式是“文件:行号”。
+```
+
+---
+
+## §6 API 与 Run 管线
+
+### §6.1 API
+
+```
+POST   /api/projects                            {prompt} → {id}
+GET    /api/projects                            我的项目
+GET    /api/projects/:id                        项目 + 消息 + 当前版本文件（仅所有者）
+POST   /api/projects/:id/runs                   发起 run，返回 SSE 流（§6.2）
+GET    /api/projects/:id/versions               版本列表（不含文件内容）
+GET    /api/projects/:id/versions/:vid          某个版本的文件
+POST   /api/projects/:id/versions/:vid/restore  恢复为新版本
+POST   /api/projects/:id/publish                发布或更新发布
+DELETE /api/projects/:id/publish                下线
+GET    /api/health
+```
+
+`RunRequest` 的结构：
+
+```ts
+type RunRequest = {
+  message?: string;   // ≤ 4000 字；trigger 为 fix 时可省略
+  trigger: 'message' | 'fix';
+  issues?: Issue[];   // trigger 为 fix 时必填，最多 10 条
+};
+```
+
+runs 路由的配置：`runtime = 'nodejs'`、`maxDuration = 300`，内部软超时为 280 秒。
+
+### §6.2 SSE 事件
+
+类型定义放在 `sse/events.ts`，前后端共用。
+
+- 传输格式：`event: <type>\ndata: <json>\n\n`。
+- 每 15 秒发送一次心跳 `: ping\n\n`。
+- 响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache, no-transform`、`X-Accel-Buffering: no`。
+
+```ts
+type ActivityStep = {
+  id: string;
+  kind: 'plan' | 'write_file' | 'delete_file' | 'check' | 'fix';
+  label: string;
+  status: 'running' | 'done' | 'error';
+  detail?: string;
+};
+
+type RunEvent =
+  | { type: 'run.started'; runId: string }
+  | { type: 'message.created'; message: MessageDTO }       // 用户消息落库后回显
+  | { type: 'agent.started'; agent: 'mike' | 'alex'; messageId: string }
+  | { type: 'agent.delta'; messageId: string; text: string } // 说明文字，不含代码
+  | { type: 'agent.step'; messageId: string; step: ActivityStep } // 新增，或按 id 覆盖
+  | { type: 'agent.completed'; message: MessageDTO }       // 完整消息，含 steps、meta、data
+  | { type: 'file.delta'; path: string; chunk: string }
+  | { type: 'file.completed'; path: string; content: string } // 以这里的内容为准
+  | { type: 'file.deleted'; path: string }
+  | { type: 'version.created'; version: VersionDTO; files: Record<string, string> }
+  | { type: 'project.updated'; project: Partial<ProjectDTO> }
+  | { type: 'run.completed'; runId: string; versionId?: string }
+  | { type: 'run.failed'; runId: string; error: { code: string; message: string; retryable: boolean } }
+  | { type: 'run.cancelled'; runId: string };
+```
+
+DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`code` 的取值：`rate_limited`、`budget_exceeded`、`busy`、`llm_error`、`timeout`、`validation_error`、`not_found`、`internal`。
+
+### §6.3 生命周期
+
+处理顺序：
+
+1. 校验入参。
+2. 检查归属。
+3. 限流（§10）。
+4. 检查并发：已有 running 的 run 时返回 409 `busy`。
+5. 创建 run，用户消息落库。
+6. 每个 agent 结束时，它的消息落库。
+7. 产出版本时，先写库再发 `version.created`。
+8. 最后更新 run 的状态。
+
+其他规则：
+
+- **取消**：客户端 abort 请求 → 服务端中止 LLM 调用 → run 标记为 cancelled。已完成的消息保留，Alex 没写完的输出丢弃。
+- **LLM 瞬时错误**：在第一个 token 到达前自动重试 1 次。
+- **所有失败**都要告诉用户原因，并提供“重试”。
+
+---
+
+## §7 代码输出协议（Alex）
+
+```
+（可选：一句话说明）
+<file path="index.html">……完整内容……</file>
+<file path="js/app.js">……</file>
+<delete path="js/old.js" />
+<summary>一到三句话说明本次改动</summary>
+```
+
+**解析器**：`protocol/file-stream-parser.ts`。
+
+```ts
+type ParserEvent =
+  | { type: 'text'; text: string }                 // 标签外的文字，转成 agent.delta
+  | { type: 'file_start'; path: string }
+  | { type: 'file_chunk'; path: string; chunk: string }
+  | { type: 'file_end'; path: string; content: string; truncated?: boolean }
+  | { type: 'delete'; path: string }
+  | { type: 'summary'; text: string };
+
+class FileStreamParser {
+  push(chunk: string): ParserEvent[];
+  end(): ParserEvent[];
+}
+```
+
+- 增量解析，要能处理被切到两个 chunk 里的标签。
+- 属性支持单引号和双引号；容忍多余空白和 CRLF。
+- 去掉开标签后的第一个换行，以及闭标签前的最后一个换行。如果内容被 ``` 包裹，去掉首尾的 fence 行。
+- 遇到第一个 `</file>` 就结束当前文件。
+- 结束时若还有未闭合的文件，输出 `truncated: true`，按自检错误处理。
+- 单测要包含分块模糊测试：同一段输入，不管在哪个位置切成两块，或用固定种子随机切成多块，结果都必须与整块输入一致。
+
+**合并**：`protocol/apply-changes.ts` 中的 `applyChanges(prev, changes)` 是纯函数。
+
+- 规范化路径：去掉开头的 `./`，禁止绝对路径和 `..`。
+- 检查 §8.1 中的各项限制，超出时报错，不能静默截断。
+
+---
+
+## §8 预览运行时
+
+### §8.1 运行时契约
+
+`runtime/contract.ts` 的 `RUNTIME_CONTRACT_PROMPT` 是这段约束文本的唯一来源，各个 prompt 都引用它。限制数值也作为常量从这里导出。
+
+```text
+## 生成应用运行时约束
+1. 纯前端静态应用，入口必须是 index.html。不使用构建工具、npm 包或 ES Module（禁止 type="module"、import/export）。
+2. 样式写在 .css 文件里，用 <link rel="stylesheet" href="styles.css"> 引入。脚本写在 .js 文件里，在 body 末尾按依赖顺序用 <script src="js/app.js"></script> 引入；多个文件共享全局作用域，建议都挂在 window.App 下。
+3. 允许的文件类型：.html .css .js .json .svg .md。最多 12 个文件，单个文件 ≤ 60KB，总计 ≤ 300KB。
+4. 只能使用以下第三方库，用根路径引用，不要使用任何外部 CDN：
+   - Tailwind CSS v4 浏览器版：<script src="/vendor/tailwind.js"></script>
+   - Lucide 图标：<script src="/vendor/lucide.js"></script>。写 <i data-lucide="plus"></i>，每次渲染后调用 lucide.createIcons()
+   - Chart.js：<script src="/vendor/chart.js"></script>，全局变量 Chart
+5. 多页面用 hash 路由（#/、#/stats），只有一个 index.html，不要使用 <base> 标签。
+6. 数据持久化直接用 localStorage，平台会按项目自动保存。key 加上应用前缀，总量不超过 1MB。不要使用 IndexedDB、Cookie、sessionStorage。
+7. 不要发起网络请求（fetch、XMLHttpRequest、WebSocket），不要引用外部图片和字体。
+```
+
+第三方库由 `scripts/copy-vendor.mjs` 从 node_modules 复制到 `public/vendor/`，复制结果提交进仓库。用到的包：`@tailwindcss/browser`、`lucide`、`chart.js`。
+
+### §8.2 已实测验证的结论
+
+以下结论已在 Chrome 158 中实测：
+
+- iframe 设置 `sandbox="allow-scripts"`、不加 `allow-same-origin` 时，访问原生 localStorage 会抛出 `SecurityError`。
+- `Object.defineProperty(window, 'localStorage', { value: shim, configurable: true })` 有效，直接写 `localStorage` 也会用到 shim。
+- iframe 和父页面之间双向 postMessage 可用。父页面收到的 `event.origin` 是字符串 `"null"`，`event.source === iframe.contentWindow`。
+- srcdoc 里以 `/` 开头的路径会按父页面的 origin 解析，`/vendor/*.js` 能正常加载。
+- 内联脚本报错时，能拿到 message、行号和 stack。`unhandledrejection` 也能捕获。
+
+### §8.3 拼装
+
+`runtime/assemble.ts`：
+
+```ts
+assemble(files, { projectId, versionId, initialStore }) → { html, lineMap, warnings }
+```
+
+- 以 `index.html` 为基础；缺少时返回一个友好的错误页。
+- 引用本地文件的 `<link rel="stylesheet">` 替换成 `<style data-file>`。
+- 引用本地文件的 `<script src>` 替换成 `<script data-file>`，内联内容里的 `</script` 要转义成 `<\/script`。
+- `/vendor/` 下的引用保持不变；其他外部资源注释掉，并加一条 warning。
+- 在 `<head>` 最前面依次注入：
+  1. `<script>window.__ATOMS__={projectId,versionId,initialStore}</script>`
+  2. bridge 脚本
+- 不要注入 `<base>`：它会把 `#/xxx` 这样的链接解析到父页面，导致 iframe 跳走。
+- `lineMap` 记录最终 HTML 中每一段来自哪个源文件。配套的 `mapLine(lineMap, line)` 返回 `{ file, line }`。
+- 这是纯函数，要写单测。
+
+### §8.4 iframe 与 Bridge
+
+**iframe**
+
+- `sandbox="allow-scripts allow-forms allow-modals allow-popups"`。永远不加 `allow-same-origin`、`allow-top-navigation`。
+- 用 srcdoc 加载，`key = versionId + refreshNonce`。
+- assemble 的结果按 `versionId` 做 memo，避免无关状态变化导致 iframe 重载。
+
+**Bridge 脚本**
+
+- 由 `runtime/bridge.ts` 的 `buildBridgeScript()` 生成。
+- 写成 ES5 风格的 IIFE，不依赖任何外部库，在用户脚本之前执行。
+- 发给父页面的每条消息都带 `__atoms: 1`。
+
+| type | 字段 | 触发时机 |
+|---|---|---|
+| `ready` | `versionId` | DOMContentLoaded |
+| `error` | `message, line?, col?, stack?` | `window.onerror` |
+| `rejection` | `message, stack?` | `unhandledrejection` |
+| `storage` | `op: 'set' \| 'remove' \| 'clear', key?, value?` | localStorage shim 的写操作 |
+
+**storage shim**
+
+- 无条件安装，初始数据来自 `window.__ATOMS__.initialStore`。
+- 完整实现 `getItem`、`setItem`、`removeItem`、`clear`、`key`、`length`。
+- 总量超过 1MB 时拒绝写入，并输出 `console.warn`。
+
+**父页面**（`hooks/use-preview-bridge.ts`）
+
+- 只处理同时满足以下条件的消息，其余一律忽略：
+  - `event.source === iframe.contentWindow`
+  - `event.origin === 'null'`
+  - `data.__atoms === 1`
+  - 通过 zod 校验（schema 放在 `bridge-messages.ts`）
+- 用 `lineMap` 把错误行号映射回 `文件:行号`，按 `message + file + line` 去重。
+- 应用数据存到主站自己的 localStorage，key 为 `atoms:appdata:<scope>`，写入做 300ms 防抖。scope 规则：
+  - 工作区里用 `projectId`；
+  - 发布页用 `pub:<slug>`。
+
+```ts
+type Issue = {
+  kind: 'runtime' | 'rejection' | 'syntax' | 'reference' | 'contract' | 'truncated';
+  message: string;
+  file?: string;
+  line?: number;
+  col?: number;
+  stack?: string;   // ≤ 1KB
+};
+```
+
+### §8.5 静态自检
+
+`runtime/static-check.ts`：`staticCheck(files) → { ok, errors: Issue[], warnings: Issue[] }`。
+
+- `index.html` 必须存在。
+- HTML 引用的本地文件必须存在。
+- 用 acorn（`ecmaVersion: 'latest'`，`sourceType: 'script'`）解析每个 `.js` 文件和 HTML 中的内联 script。
+- 出现 `type="module"`、`import`/`export`，或引用了非 `/vendor` 的外部资源，都算错误。
+
+### §8.6 运行错误修复
+
+- 预览加载新版本后，`ready` 之前和之后 4 秒内出现的 `error`、`rejection` 视为运行错误。
+- 出现运行错误时，预览下方显示问题条：问题数量；展开后逐条列出 `文件:行号` 和 message；带一个“让 Alex 修复”按钮。
+- 点击按钮后发起 `trigger='fix'` 的 run：跳过 Mike；Alex 的上下文按 §5.4 的“修复”列构建；产出的版本 `source='fix'`。
+
+---
+
+## §9 版本与发布
+
+- **版本列表**：按版本号倒序，标出当前版本。“查看”进入只读模式：预览和代码都切到该版本，顶部显示“正在查看 v3 · 回到最新 · 恢复此版本”。
+- **恢复**：把旧快照复制成新版本，`source='restore'`，摘要写“恢复自 v3”，并设为当前版本。
+- **发布**：
+  - 第一次发布时生成 slug：`<标题的 ascii 化结果，没有则用 app>-<6 位 nanoid>`，全部小写。生成逻辑放在 `lib/slug.ts`，是纯函数，要写单测。
+  - 设置 `published_version_id = current_version_id`。
+  - 当前版本和已发布版本不一样时，按钮显示“更新发布”。
+  - 下线时清空 `published_version_id`，slug 保留。
+- **`/p/[slug]` 页面**：服务端读取已发布版本，全屏渲染 PreviewFrame，应用数据的 scope 为 `pub:<slug>`。带 OG 元数据（标题、简介）。
+
+---
+
+## §10 稳定性、成本与安全
+
+- **限流**：按自然日（UTC）统计每个匿名 ID 和每个 IP 的 run 数，以及全站 token 总量，阈值见 §2.3。超限时返回 429，提示要友好，例如“今日体验次数已用完，明天再来”。前端显示“今日剩余 N 次”。
+- **单次上限**：
+  - Alex：`maxOutputTokens = 20000`
+  - Mike：`2000`
+  - 用户消息：≤ 4000 字
+- **API 规范**：所有入参用 zod 校验；错误统一返回 `{ error: { code, message } }`；提供 `error.tsx` 和 `not-found.tsx`。
+- **安全要求**：
+  - 遵守 iframe 规则（§8.4）和 postMessage 校验（§8.4）。
+  - Markdown 不渲染原始 HTML。
+  - API key 只在服务端使用，不能出现在日志和 SSE 里。
+  - IP 只存哈希。
+  - `/dev/*` 在生产环境返回 404。
+- **安全响应头**（在 `next.config` 中配置）：`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`、`X-Frame-Options: SAMEORIGIN`。
+- **日志**：每个 run 结束时输出一行结构化日志，包含 runId、projectId、status、耗时、tokens、模型。
+
+---
+
+## §11 测试与验收
+
+**单测（Vitest，必须写）**
+
+- 解析器（含分块模糊测试）、applyChanges、assemble（含 lineMap）、bridge 消息 schema、staticCheck
+- mergePlan、上下文构建、slug、限流计算
+- SSE 客户端解析
+- orchestrator：用 fake 的 llm 和 repo 测以下场景：create、edit、question、自检后修复、fix 触发
+
+**Mock LLM（`MOCK_LLM=1`）**
+
+- Mike 返回固定的 decision。
+- Alex 以小块加 20–50ms 延迟流式输出一个固定的记账本应用（3–4 个文件）。
+- 用户消息中的关键字可以触发特定场景：
+  - `[mock:syntax-error]`：第一次输出带语法错误
+  - `[mock:runtime-error]`：版本运行时报错
+  - `[mock:question]`：Mike 判定为提问
+
+**最终验收**：在线上环境按 §0.1 逐条验证，每条都要有可复现的操作步骤和结果。见 Step 7。
