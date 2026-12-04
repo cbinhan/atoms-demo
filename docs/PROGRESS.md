@@ -7,7 +7,7 @@
 | Step | 内容 | 状态 | 完成日期 |
 |---|---|---|---|
 | 0 | 准备（手动） | ⬜ | |
-| 1 | 工程骨架与首次上线 | 🟡 | |
+| 1 | 工程骨架与首次上线 | ✅ | 2026-12-04 |
 | 2 | 预览运行时 | ⬜ | |
 | 3 | 智能体生成主流程 | ⬜ | |
 | 4 | 对话迭代、版本管理、运行错误修复 | ⬜ | |
@@ -17,7 +17,7 @@
 
 ## 线上信息
 
-- 线上地址：
+- 线上地址：https://atoms-demo-alpha.vercel.app （部署在 Vercel，国内访问需代理）
 - GitHub：https://github.com/cbinhan/atoms-demo
 - 示例作品：
 
@@ -46,12 +46,15 @@
 - 已知问题 / 待办：
   - 开发模式下，首次访问页面会返回两条相同值的 `Set-Cookie: atoms_aid`（Expires 差 1 秒）；生产构建（`next start`）只有一条，无影响。
   - `eslint-config-next` 依赖的部分插件声明的 peer 是 eslint ≤ 9，但模板自带 eslint 10；pnpm 会报 peer 警告，lint 运行正常。
-  - 决定（2026-12-04）：绑定自定义域名、itdog 检测暂不做，原因见 SPEC §0.3。线上使用 `*.vercel.app`，README 注明“部署在 Vercel，国内访问需要代理”。SPEC、DEPLOY.md（改为附录）、BUILD_GUIDE、prompts 01/07 已同步。
-  - 待你操作：按 `docs/DEPLOY.md` 完成 Vercel 部署和生产库迁移，验证线上 `/api/health`，然后把 Step 1 改为 ✅，并在这里和 README 填上线上地址。
+  - **暂不做：绑定自定义域名、itdog 国内访问检测**（2026-12-04 决定）。原因：评审方会用代理访问，`*.vercel.app` 在代理下可以正常打开。线上直接使用 https://atoms-demo-alpha.vercel.app ，README 注明“国内访问需要代理”。SPEC §0.3、DEPLOY.md（改为附录）、BUILD_GUIDE、prompts 01/07 已同步，后续 Step 不再检查这两项。
+  - 待办（Step 3 上线真实模型前）：确认 Vercel 生产环境 `MOCK_LLM=0`，且已填 `OPENROUTER_API_KEY`。
 - 手动验证结果（本地，Claude 执行）：
   - `pnpm typecheck && pnpm lint && pnpm test`（9 个用例）全部通过，`pnpm build` 成功（`.env.local` 中没有 `IP_HASH_SALT` 时也能构建）。
   - `next dev` 和 `next start`：`/api/health` 返回 `{"ok":true,"db":"ok"}`（连接 `.env.local` 中的 Neon 数据库）；首次访问下发 `atoms_aid`，生产模式带 `Secure`；带合法 cookie 时不再下发；非法 cookie 会被替换；首次请求中 `getOwnerId()` 已经能读到新 id（临时路由验证，已删除）；三个安全头齐全。
   - `pnpm db:migrate`（dev 分支）：本会话没有权限读取 `.env.local`，由你补好 `.env.local` 后执行完成。
+- 线上验证（2026-12-04）：
+  - 你完成：Vercel 部署；生产库（Neon `production` 分支）已迁移，messages、projects、runs、versions 四张表都在；配置了生产环境变量 `DATABASE_URL`、`IP_HASH_SALT`、`APP_URL`（已改为实际地址并 Redeploy）、`MOCK_LLM`、`OPENROUTER_API_KEY`；浏览器中能看到 `atoms_aid`。
+  - Claude 复核：`GET https://atoms-demo-alpha.vercel.app/api/health` 返回 200，内容为 `{"ok":true,"db":"ok",…}`；首页下发 `atoms_aid`（Secure、HttpOnly、SameSite=lax、1 年），三个安全头齐全。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）
