@@ -1,8 +1,8 @@
 import { APICallError, RetryError } from "ai";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { describeForLog, toLlmError } from "@/lib/llm/provider";
-import { LlmError } from "@/lib/llm/types";
+import { createOpenRouterLlm, describeForLog, toLlmError } from "@/lib/llm/provider";
+import { LlmError, type LlmStreamPart } from "@/lib/llm/types";
 
 function apiError(statusCode: number | undefined, isRetryable: boolean, message = "upstream said no") {
   return new APICallError({
@@ -65,5 +65,84 @@ describe("describeForLog", () => {
     expect(line).toContain("status=401");
     expect(line).not.toMatch(/sk-or-v1-0123456789abcdef|sk-or-v1-zzzzzzzzzzzz/);
     expect(line).toContain("[redacted]");
+  });
+});
+
+/**
+ * SPEC §6.3: a transient error before the first token is retried once, by
+ * the SDK. These run the real provider over a scripted network.
+ */
+describe("retry of transient errors", () => {
+  const ENV = {
+    OPENROUTER_API_KEY: "sk-or-v1-test-key-0000000000",
+    LLM_BASE_URL: "https://openrouter.example/api/v1",
+    MODEL_PLANNER: "planner-model",
+    MODEL_ENGINEER: "engineer-model",
+  };
+
+  const chunk = (body: object) => `data: ${JSON.stringify(body)}\n\n`;
+  const base = { id: "gen-1", object: "chat.completion.chunk", created: 0, model: "engineer-model" };
+  const streamOk = () =>
+    new Response(
+      chunk({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "你好" }, finish_reason: null }] }) +
+        chunk({
+          ...base,
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 },
+        }) +
+        "data: [DONE]\n\n",
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+  // `retry-after-ms` keeps the SDK from waiting its default two seconds.
+  const failure = (status: number) =>
+    new Response(JSON.stringify({ error: { message: "upstream trouble", code: status } }), {
+      status,
+      headers: { "Content-Type": "application/json", "retry-after-ms": "1" },
+    });
+
+  async function collect(fetch: typeof globalThis.fetch): Promise<LlmStreamPart[]> {
+    const llm = createOpenRouterLlm(ENV, { fetch });
+    const parts: LlmStreamPart[] = [];
+    for await (const part of llm.streamText({
+      agent: "alex",
+      purpose: "write",
+      system: "s",
+      prompt: "p",
+      userMessage: "u",
+      signal: new AbortController().signal,
+    })) {
+      parts.push(part);
+    }
+    return parts;
+  }
+
+  const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+
+  it("retries a 503 once and then streams normally", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(failure(503)).mockResolvedValueOnce(streamOk());
+    const parts = await collect(fetch);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(parts[0]).toEqual({ type: "text", text: "你好" });
+    expect(parts.at(-1)).toMatchObject({ type: "finish", usage: { tokensIn: 12, tokensOut: 3 } });
+  });
+
+  it("gives up after the one retry, with a retryable error for the user", async () => {
+    const logged = quiet();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => failure(503));
+    await expect(collect(fetch)).rejects.toMatchObject({ name: "LlmError", retryable: true, status: 503 });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // The log names the status and never the key.
+    const line = String(logged.mock.calls[0]?.[0]);
+    expect(line).toContain("503");
+    expect(line).not.toContain(ENV.OPENROUTER_API_KEY);
+    logged.mockRestore();
+  });
+
+  it("does not retry an error that would fail the same way again", async () => {
+    const logged = quiet();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => failure(400));
+    await expect(collect(fetch)).rejects.toMatchObject({ name: "LlmError", retryable: false });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    logged.mockRestore();
   });
 });

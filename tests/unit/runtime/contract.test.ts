@@ -6,6 +6,7 @@ import {
   MAX_FILE_BYTES,
   MAX_STORAGE_BYTES,
   MAX_TOTAL_BYTES,
+  PREVIEW_SANDBOX,
   RUNTIME_CONTRACT_PROMPT,
   VENDOR_WHITELIST,
 } from "@/lib/runtime/contract";
@@ -34,5 +35,19 @@ describe("runtime contract", () => {
       expect(RUNTIME_CONTRACT_PROMPT).toContain(`<script src="${path}"></script>`);
     }
     expect(RUNTIME_CONTRACT_PROMPT.split("\n").filter((line) => /^\d\. /.test(line))).toHaveLength(7);
+  });
+});
+
+describe("PREVIEW_SANDBOX (SPEC §8.4, hard rule 1)", () => {
+  const tokens = PREVIEW_SANDBOX.split(/\s+/);
+
+  it("lets the app run scripts, forms, dialogs and popups", () => {
+    expect(tokens).toEqual(["allow-scripts", "allow-forms", "allow-modals", "allow-popups"]);
+  });
+
+  it("never gives the app this site's origin or the top window", () => {
+    expect(tokens).not.toContain("allow-same-origin");
+    expect(tokens.some((token) => token.startsWith("allow-top-navigation"))).toBe(false);
+    expect(tokens).not.toContain("allow-popups-to-escape-sandbox");
   });
 });

@@ -29,6 +29,14 @@ export const VENDOR_SCRIPTS = {
 /** The only third-party resources a generated app may load. */
 export const VENDOR_WHITELIST: readonly string[] = Object.values(VENDOR_SCRIPTS);
 
+/**
+ * `sandbox` of every iframe that runs a generated app (SPEC §8.4): the
+ * workspace preview and the published page. Never `allow-same-origin` (the
+ * code would get this site's origin, its storage and its cookies) and never
+ * `allow-top-navigation` (it could navigate the host page away).
+ */
+export const PREVIEW_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups";
+
 const kb = (bytes: number) => `${bytes / 1024}KB`;
 
 export const RUNTIME_CONTRACT_PROMPT = `## 生成应用运行时约束

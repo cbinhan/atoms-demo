@@ -17,6 +17,7 @@ import { getEnv, type Env } from "@/lib/env";
 import { createMockLlm } from "@/lib/llm/mock";
 import { modelFor } from "@/lib/llm/models";
 import { generateStructured } from "@/lib/llm/structured";
+import { describeErrorForLog } from "@/lib/redact";
 import {
   LlmError,
   StructuredOutputError,
@@ -65,16 +66,8 @@ function isAbort(error: unknown): boolean {
 
 /** One log line without credentials: keys and bearer tokens are masked. */
 export function describeForLog(error: unknown): string {
-  const status = APICallError.isInstance(error) ? ` status=${error.statusCode ?? "?"}` : "";
-  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-  return (
-    status.trim() +
-    " " +
-    text
-      .slice(0, 500)
-      .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-[redacted]")
-      .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-  ).trim();
+  const status = APICallError.isInstance(error) ? `status=${error.statusCode ?? "?"} ` : "";
+  return status + describeErrorForLog(error);
 }
 
 function userMessageFor(status: number | undefined): string {
@@ -104,11 +97,13 @@ export function toLlmError(error: unknown): unknown {
   return new LlmError(userMessageFor(undefined), { retryable: true, cause });
 }
 
-export function createOpenRouterLlm(env: ProviderEnv): Llm {
+/** `fetch` replaces the network in tests. */
+export function createOpenRouterLlm(env: ProviderEnv, options: { fetch?: typeof fetch } = {}): Llm {
   const openrouter = createOpenRouter({
     apiKey: env.OPENROUTER_API_KEY,
     baseURL: env.LLM_BASE_URL,
     compatibility: "strict",
+    ...(options.fetch ? { fetch: options.fetch } : {}),
   });
 
   const fail = (call: LlmCall, error: unknown): unknown => {

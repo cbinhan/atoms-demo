@@ -85,6 +85,26 @@ export type BridgeErrorMessage = Extract<BridgeMessage, { type: "error" }>;
 export type BridgeRejectionMessage = Extract<BridgeMessage, { type: "rejection" }>;
 export type BridgeStorageMessage = Extract<BridgeMessage, { type: "storage" }>;
 
+/** The parts of a `MessageEvent` the parent page judges. */
+export type BridgeEventLike = { source: unknown; origin: string; data: unknown };
+
+/**
+ * The bridge message carried by `event`, or null if the event must be
+ * ignored (SPEC §8.4). The iframe runs untrusted, generated code, so all of
+ * these must hold: it comes from our iframe's window, from the opaque origin
+ * a sandbox without `allow-same-origin` has, carries the bridge marker, and
+ * matches the schema.
+ */
+export function acceptBridgeEvent(event: BridgeEventLike, frame: unknown): BridgeMessage | null {
+  if (!frame || event.source !== frame) return null;
+  if (event.origin !== "null") return null;
+  const data = event.data;
+  if (typeof data !== "object" || data === null) return null;
+  if ((data as { __atoms?: unknown }).__atoms !== BRIDGE_MARKER) return null;
+  const parsed = bridgeMessageSchema.safeParse(data);
+  return parsed.success ? parsed.data : null;
+}
+
 // ---------------------------------------------------------------------------
 // Line mapping
 // ---------------------------------------------------------------------------

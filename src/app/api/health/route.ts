@@ -2,12 +2,7 @@ import { sql } from "drizzle-orm";
 import { connection } from "next/server";
 
 import { getDb } from "@/lib/db/client";
-
-function describeError(error: unknown): string {
-  const text = error instanceof Error ? `${error.name}: ${error.message}` : "UnknownError";
-  // Never log connection strings (they embed credentials).
-  return text.replace(/postgres(?:ql)?:\/\/\S+/gi, "postgres://[redacted]");
-}
+import { describeErrorForLog } from "@/lib/redact";
 
 export async function GET() {
   // Always run at request time; never prerender a health check.
@@ -20,7 +15,7 @@ export async function GET() {
     await getDb().execute(sql`select 1`);
     return Response.json({ ok: true, db: "ok", time }, { headers });
   } catch (error) {
-    console.error(`[health] database check failed: ${describeError(error)}`);
+    console.error(`[health] database check failed: ${describeErrorForLog(error)}`);
     return Response.json({ ok: false, db: "error", time }, { status: 503, headers });
   }
 }

@@ -7,6 +7,7 @@ import { usePreviewBridge } from "@/hooks/use-preview-bridge";
 import { getAppDataStore } from "@/lib/runtime/app-data";
 import { assemble } from "@/lib/runtime/assemble";
 import type { BridgeMessage, Issue } from "@/lib/runtime/bridge-messages";
+import { PREVIEW_SANDBOX } from "@/lib/runtime/contract";
 import { cn } from "@/lib/utils";
 
 export type PreviewFrameProps = {
@@ -95,15 +96,13 @@ function PreviewDocument({
     onSelfReload,
   });
 
-  // Generated code is untrusted. The sandbox must never include
-  // allow-same-origin (it would give the code this site's origin) or
-  // allow-top-navigation (it could navigate the host page away).
+  // Generated code is untrusted: see PREVIEW_SANDBOX for what it may do.
   return (
     <iframe
       ref={iframeRef}
       title="应用预览"
       srcDoc={assembled.html}
-      sandbox="allow-scripts allow-forms allow-modals allow-popups"
+      sandbox={PREVIEW_SANDBOX}
       className={cn("size-full border-0 bg-white", className)}
     />
   );

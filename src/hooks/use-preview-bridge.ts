@@ -4,8 +4,7 @@ import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 
 import { getAppDataStore, toStorageOp } from "@/lib/runtime/app-data";
 import {
-  BRIDGE_MARKER,
-  bridgeMessageSchema,
+  acceptBridgeEvent,
   issueKey,
   toIssue,
   type BridgeMessage,
@@ -52,19 +51,10 @@ export function usePreviewBridge(options: PreviewBridgeOptions): void {
   const sessionRef = useRef<Session | null>(null);
 
   const handleMessage = useEffectEvent((event: MessageEvent) => {
-    // The iframe runs untrusted, generated code. A message is only accepted
-    // when it comes from our iframe's window, from the opaque origin that a
-    // sandbox without allow-same-origin has, carries the bridge marker, and
-    // matches the schema. Anything else is ignored.
-    const frame = iframeRef.current?.contentWindow;
-    if (!frame || event.source !== frame) return;
-    if (event.origin !== "null") return;
-    const data: unknown = event.data;
-    if (typeof data !== "object" || data === null) return;
-    if ((data as { __atoms?: unknown }).__atoms !== BRIDGE_MARKER) return;
-    const parsed = bridgeMessageSchema.safeParse(data);
-    if (!parsed.success) return;
-    const message = parsed.data;
+    // Untrusted code runs in the iframe: see `acceptBridgeEvent` for the
+    // checks every message must pass.
+    const message = acceptBridgeEvent(event, iframeRef.current?.contentWindow);
+    if (!message) return;
 
     const session = (sessionRef.current ??= { doc: null, seenIssues: new Set(), stale: false });
     session.doc ??= message.doc;

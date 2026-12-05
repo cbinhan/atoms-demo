@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  acceptBridgeEvent,
   MAX_BRIDGE_MESSAGE_CHARS,
   MAX_ISSUE_STACK_CHARS,
   bridgeMessageSchema,
@@ -189,5 +190,45 @@ describe("issueKey", () => {
     expect(issueKey(issue)).not.toBe(issueKey({ ...issue, file: "js/util.js" }));
     expect(issueKey(issue)).not.toBe(issueKey({ ...issue, message: "bang" }));
     expect(issueKey({ kind: "runtime", message: "boom" })).not.toBe(issueKey(issue));
+  });
+});
+
+describe("acceptBridgeEvent (SPEC §8.4, hard rule 2)", () => {
+  const frame = { name: "our iframe's window" };
+  const ready = { ...base, type: "ready", versionId: "v1" };
+  const event = (fields: Partial<{ source: unknown; origin: string; data: unknown }> = {}) => ({
+    source: frame,
+    origin: "null",
+    data: ready,
+    ...fields,
+  });
+
+  it("accepts a valid message from our sandboxed iframe", () => {
+    expect(acceptBridgeEvent(event(), frame)).toEqual(ready);
+  });
+
+  it("ignores a message from any other window", () => {
+    expect(acceptBridgeEvent(event({ source: { name: "another" } }), frame)).toBeNull();
+    expect(acceptBridgeEvent(event({ source: null }), frame)).toBeNull();
+    // No iframe mounted: nothing can be ours.
+    expect(acceptBridgeEvent(event({ source: undefined }), undefined)).toBeNull();
+    expect(acceptBridgeEvent(event({ source: null }), null)).toBeNull();
+  });
+
+  it("ignores a message from a real origin, even this site's", () => {
+    expect(acceptBridgeEvent(event({ origin: "http://localhost:3000" }), frame)).toBeNull();
+    expect(acceptBridgeEvent(event({ origin: "https://evil.example" }), frame)).toBeNull();
+  });
+
+  it("ignores a message without the bridge marker", () => {
+    expect(acceptBridgeEvent(event({ data: { ...ready, __atoms: 2 } }), frame)).toBeNull();
+    expect(acceptBridgeEvent(event({ data: { ...ready, __atoms: "1" } }), frame)).toBeNull();
+    expect(acceptBridgeEvent(event({ data: "ready" }), frame)).toBeNull();
+    expect(acceptBridgeEvent(event({ data: null }), frame)).toBeNull();
+  });
+
+  it("ignores a marked message that does not match the schema", () => {
+    expect(acceptBridgeEvent(event({ data: { ...base, type: "navigate", url: "/" } }), frame)).toBeNull();
+    expect(acceptBridgeEvent(event({ data: { ...base, type: "ready" } }), frame)).toBeNull();
   });
 });

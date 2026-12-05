@@ -23,6 +23,7 @@ import {
 import type { FinalRunStatus, NewMessage, Repo } from "@/lib/db/repo";
 import { addUsage, LlmError, ZERO_USAGE, type Llm, type LlmUsage } from "@/lib/llm/types";
 import type { FileMap } from "@/lib/protocol/apply-changes";
+import { describeErrorForLog } from "@/lib/redact";
 import type { Issue } from "@/lib/runtime/bridge-messages";
 import type {
   AgentName,
@@ -552,11 +553,6 @@ function toErrorInfo(error: unknown, signal: AbortSignal): RunErrorInfo {
   return { code: "internal", message: "服务器出错了，请重试。", retryable: true };
 }
 
-function describeUnexpected(error: unknown): string {
-  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-  return text.slice(0, 500).replace(/postgres(?:ql)?:\/\/\S+/gi, "postgres://[redacted]");
-}
-
 /** The result of storing a run's final status; storing never throws. */
 type StoredEnd = { ok: true; message: MessageDTO | null } | { ok: false; cause: unknown };
 
@@ -637,7 +633,7 @@ export async function executeRun(input: RunInput, deps: RunDeps): Promise<RunOut
     } else {
       // The run stays `running` until it counts as a zombie; the client still
       // has to be told that it is over.
-      console.error(`[run] ${runId} could not be finalised: ${describeUnexpected(stored.cause)}`);
+      console.error(`[run] ${runId} could not be finalised: ${describeErrorForLog(stored.cause)}`);
     }
   };
 
@@ -656,7 +652,7 @@ export async function executeRun(input: RunInput, deps: RunDeps): Promise<RunOut
     } else {
       const info = toErrorInfo(error, signal);
       if (info.code === "internal") {
-        console.error(`[run] ${runId} failed unexpectedly: ${describeUnexpected(error)}`);
+        console.error(`[run] ${runId} failed unexpectedly: ${describeErrorForLog(error)}`);
       }
       report(await storeEnd(state, { status: "failed", info }));
       outcome = { status: "failed", error: info, ...state.usage };
