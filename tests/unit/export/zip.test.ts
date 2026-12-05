@@ -8,8 +8,7 @@ const bundle = planExport({
   title: "Budget",
   slug: null,
   version: { number: 2, summary: "s" },
-  currentNumber: 2,
-  requirements: ["R"],
+  requirements: { items: ["R"], fromCurrentPlan: false },
   files: {
     "index.html": '<script src="/vendor/tailwind.js"></script><script src="js/app.js"></script>',
     "js/app.js": "localStorage.setItem('budget:n', '1');\n",

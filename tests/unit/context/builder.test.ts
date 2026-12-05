@@ -6,8 +6,9 @@ import {
   buildMikeContext,
   buildRepairContext,
   estimateTokens,
+  formatRestoreNote,
   MAX_TURN_USER_CHARS,
-  recentTurns,
+  recentHistory,
   selectFileBodies,
 } from "@/lib/context/builder";
 import { RUNTIME_CONTRACT_PROMPT } from "@/lib/runtime/contract";
@@ -66,7 +67,9 @@ function turn(runId: string, user: string, summary: string | null): MessageDTO[]
   return result;
 }
 
-describe("recentTurns", () => {
+const recentTurns = (...args: Parameters<typeof recentHistory>) => recentHistory(...args).turns;
+
+describe("recentHistory: turns", () => {
   it("pairs the user's words with Alex's summary, oldest first", () => {
     const messages = [...turn("r1", "做一个记账本", "完成了记账本 v1"), ...turn("r2", "换成绿色", "主色改为绿色")];
     expect(recentTurns(messages, null)).toEqual([
@@ -97,6 +100,27 @@ describe("recentTurns", () => {
     expect(recentTurns(messages, null)).toEqual([{ user: "第一轮", outcome: "v1" }]);
   });
 
+  it("skips a run that was stopped or failed after Mike had replied", () => {
+    const [stoppedUser, stoppedMike] = turn("r2", "增加休息计时", null);
+    const [failedUser, failedMike] = turn("r3", "加一个统计图", null);
+    const messages = [
+      ...turn("r1", "第一轮", "v1"),
+      stoppedUser,
+      stoppedMike,
+      message({ runId: "r2", role: "system", content: "已停止", data: { type: "notice", notice: "cancelled" } }),
+      failedUser,
+      failedMike,
+      message({
+        runId: "r3",
+        role: "system",
+        kind: "error",
+        content: "模型出错",
+        data: { type: "error", code: "llm_error", retryable: true, request: null },
+      }),
+    ];
+    expect(recentHistory(messages, null)).toEqual({ turns: [{ user: "第一轮", outcome: "v1" }], restore: null });
+  });
+
   it("marks a turn that Mike answered without code", () => {
     const [only] = recentTurns(turn("r1", "数据存在哪里？", null), null);
     expect(only.user).toBe("数据存在哪里？");
@@ -109,6 +133,80 @@ describe("recentTurns", () => {
     expect(Array.from(only.user)).toHaveLength(MAX_TURN_USER_CHARS + 1);
     expect(only.user.endsWith("😀…")).toBe(true);
     expect(only.user.isWellFormed()).toBe(true);
+  });
+});
+
+function restoreCard(number: number, restoredFrom?: number): MessageDTO {
+  return message({
+    runId: null,
+    role: "system",
+    kind: "version",
+    content: `恢复自 v${restoredFrom ?? 1}`,
+    data: { type: "version", versionId: `v${number}`, number, source: "restore", ...(restoredFrom ? { restoredFrom } : {}) },
+  });
+}
+
+describe("recentHistory: restores", () => {
+  it("starts after the last restore and does not fill up from before it", () => {
+    const messages = [
+      ...turn("r1", "做一个番茄钟", "生成了番茄钟"),
+      ...turn("r2", "把主色改成绿色", "主色改成了绿色"),
+      ...turn("r3", "今日番茄数存在哪里？", null),
+      restoreCard(3, 1),
+      ...turn("r4", "增加休息计时", "增加了休息计时"),
+    ];
+    expect(recentHistory(messages, null)).toEqual({
+      turns: [{ user: "增加休息计时", outcome: "增加了休息计时" }],
+      restore: { restoredFrom: 1 },
+    });
+  });
+
+  it("only has the note right after a restore", () => {
+    const messages = [...turn("r1", "做一个番茄钟", "v1"), ...turn("r2", "改成绿色", "v2"), restoreCard(3, 1)];
+    expect(recentHistory(messages, "r-current")).toEqual({ turns: [], restore: { restoredFrom: 1 } });
+  });
+
+  it("uses the last of several restores", () => {
+    const messages = [
+      ...turn("r1", "a", "v1"),
+      restoreCard(2, 1),
+      ...turn("r2", "b", "v3"),
+      restoreCard(4, 3),
+      ...turn("r3", "c", "v5"),
+    ];
+    expect(recentHistory(messages, null)).toEqual({ turns: [{ user: "c", outcome: "v5" }], restore: { restoredFrom: 3 } });
+  });
+
+  it("drops the note once three turns follow the restore", () => {
+    const messages = [
+      ...turn("r1", "改成绿色", "v2"),
+      restoreCard(3, 1),
+      ...["a", "b", "c"].flatMap((name) => turn(`r-${name}`, name, `did ${name}`)),
+    ];
+    expect(recentHistory(messages, null)).toEqual({
+      turns: ["a", "b", "c"].map((name) => ({ user: name, outcome: `did ${name}` })),
+      restore: null,
+    });
+  });
+
+  it("does not count a stopped run after the restore", () => {
+    const [stoppedUser, stoppedMike] = turn("r3", "被停止", null);
+    const messages = [
+      restoreCard(3, 1),
+      ...turn("r1", "a", "v4"),
+      ...turn("r2", "b", "v5"),
+      stoppedUser,
+      stoppedMike,
+      message({ runId: "r3", role: "system", content: "已停止", data: { type: "notice", notice: "cancelled" } }),
+    ];
+    expect(recentHistory(messages, null).restore).toEqual({ restoredFrom: 1 });
+  });
+
+  it("an old card without the source number gets a note without it", () => {
+    const history = recentHistory([...turn("r1", "改成绿色", "v2"), restoreCard(3)], null);
+    expect(history.restore).toEqual({ restoredFrom: null });
+    expect(formatRestoreNote({ restoredFrom: null })).toBe("用户恢复过旧版本，之前的修改已撤销。");
+    expect(formatRestoreNote({ restoredFrom: 1 })).toBe("用户已恢复到 v1，v1 之后的修改已撤销。");
   });
 });
 
@@ -185,6 +283,22 @@ describe("buildMikeContext", () => {
     expect(later.prompt).not.toContain("最近的对话");
   });
 
+  it("puts the restore note first in the recent turns, also when no turn follows it", () => {
+    const withTurn = buildMikeContext({
+      plan,
+      files,
+      versionNumber: 4,
+      turns: [{ user: "加一个按月筛选", outcome: "加了筛选" }],
+      restore: { restoredFrom: 1 },
+      userMessage: "x",
+    });
+    expect(withTurn.prompt).toContain(
+      "## 最近的对话\n用户已恢复到 v1，v1 之后的修改已撤销。\n1. 用户：加一个按月筛选\n   结果：加了筛选",
+    );
+    const alone = buildMikeContext({ plan, files, versionNumber: 3, turns: [], restore: { restoredFrom: 1 }, userMessage: "x" });
+    expect(alone.prompt).toContain("## 最近的对话\n用户已恢复到 v1，v1 之后的修改已撤销。\n\n## 本轮用户消息");
+  });
+
   it("copes with a project that has nothing yet", () => {
     const empty = buildMikeContext({ plan: null, files: {}, versionNumber: null, turns: [], userMessage: "做个番茄钟" });
     expect(empty.prompt).toContain("（还没有计划）");
@@ -226,6 +340,18 @@ describe("buildAlexContext", () => {
     expect(context.prompt).toContain("只输出需要改动的文件");
     expect(context.prompt).toContain("没有改动的文件不要输出");
     expect(context.prompt).toContain("可能要改的文件：styles.css");
+  });
+
+  it("tells Alex about a restore as well", () => {
+    const context = buildAlexContext({
+      plan,
+      files,
+      turns: [],
+      restore: { restoredFrom: 2 },
+      brief: "b",
+      userMessage: "u",
+    });
+    expect(context.prompt).toContain("## 最近的对话\n用户已恢复到 v2，v2 之后的修改已撤销。");
   });
 
   it("lists only target files that exist", () => {

@@ -38,19 +38,52 @@ export type RecentTurn = {
 
 const NO_CODE_CHANGE = "（Mike 直接回答，没有改动代码）";
 
+/** The last restore, when the window of recent turns stops at it. */
+export type RestoreNote = {
+  /** The version that was restored; null on a card stored before this was recorded. */
+  restoredFrom: number | null;
+};
+
+export type RecentHistory = {
+  turns: RecentTurn[];
+  /**
+   * Set while fewer than `limit` turns follow the last restore: the window
+   * would reach back past it, and the model has to know that what came
+   * before was undone.
+   */
+  restore: RestoreNote | null;
+};
+
+/** A run that ended without its result: failed (error card) or stopped. */
+const endedWithoutResult = (message: MessageDTO) =>
+  message.kind === "error" ||
+  message.data?.type === "error" ||
+  (message.data?.type === "notice" && message.data.notice === "cancelled");
+
 /**
- * Summarises the last `limit` finished turns. A turn is one run: its user
- * message plus what the agents made of it. The current run is left out (its
- * message is the task itself), and so are runs without any agent result, so
- * that failed attempts do not push real history out of the window.
+ * Summarises the last `limit` turns (SPEC §5.4). A turn is one run: its user
+ * message plus what the agents made of it. Left out: the current run (its
+ * message is the task itself); runs that failed or were stopped, even after
+ * Mike replied, so that attempts without a result neither take up the window
+ * nor read like answers; and everything before the last restore, which the
+ * restore undid. The window is not filled up from before a restore.
  */
-export function recentTurns(
+export function recentHistory(
   messages: readonly MessageDTO[],
   currentRunId: string | null,
   limit: number = RECENT_TURNS,
-): RecentTurn[] {
+): RecentHistory {
+  let start = 0;
+  let restore: RestoreNote | null = null;
+  for (const [index, message] of messages.entries()) {
+    const data = message.data;
+    if (message.role !== "system" || data?.type !== "version" || data.source !== "restore") continue;
+    start = index + 1;
+    restore = { restoredFrom: data.restoredFrom ?? null };
+  }
+
   const byRun = new Map<string, MessageDTO[]>();
-  for (const message of messages) {
+  for (const message of messages.slice(start)) {
     if (!message.runId || message.runId === currentRunId) continue;
     const group = byRun.get(message.runId);
     if (group) group.push(message);
@@ -61,7 +94,7 @@ export function recentTurns(
   for (const group of byRun.values()) {
     const user = group.find((message) => message.role === "user");
     const agentMessages = group.filter((message) => message.role === "agent");
-    if (!user || agentMessages.length === 0) continue;
+    if (!user || agentMessages.length === 0 || group.some(endedWithoutResult)) continue;
 
     let outcome = NO_CODE_CHANGE;
     for (const message of agentMessages) {
@@ -69,7 +102,10 @@ export function recentTurns(
     }
     turns.push({ user: truncateChars(user.content, MAX_TURN_USER_CHARS, "…"), outcome });
   }
-  return turns.slice(-limit);
+  return {
+    turns: turns.slice(-limit),
+    restore: turns.length < limit ? restore : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +157,21 @@ function formatTurns(turns: readonly RecentTurn[]): string {
   return turns
     .map((turn, index) => `${index + 1}. 用户：${turn.user}\n   结果：${turn.outcome}`)
     .join("\n");
+}
+
+export function formatRestoreNote(note: RestoreNote): string {
+  const from = note.restoredFrom;
+  return from === null
+    ? "用户恢复过旧版本，之前的修改已撤销。"
+    : `用户已恢复到 v${from}，v${from} 之后的修改已撤销。`;
+}
+
+/** The "最近的对话" section, or null when there is nothing to say. */
+function historySection(turns: readonly RecentTurn[], restore: RestoreNote | null | undefined): string | null {
+  const parts: string[] = [];
+  if (restore) parts.push(formatRestoreNote(restore));
+  if (turns.length > 0) parts.push(formatTurns(turns));
+  return parts.length > 0 ? section("最近的对话", parts.join("\n")) : null;
 }
 
 export function formatIssue(issue: Issue): string {
@@ -201,6 +252,8 @@ export type MikeContextInput = {
   /** Number of the current version, or null before the first one. */
   versionNumber: number | null;
   turns: readonly RecentTurn[];
+  /** The last restore, if the turns stop at it (`recentHistory`). */
+  restore?: RestoreNote | null;
   userMessage: string;
 };
 
@@ -215,7 +268,8 @@ export function buildMikeContext(input: MikeContextInput): LlmPrompt {
     section("当前计划", formatPlan(input.plan)),
     section("文件清单", formatManifest(input.files)),
   ];
-  if (input.turns.length > 0) sections.push(section("最近的对话", formatTurns(input.turns)));
+  const history = historySection(input.turns, input.restore);
+  if (history) sections.push(history);
   sections.push(section("本轮用户消息", input.userMessage));
 
   return { system: MIKE_SYSTEM_PROMPT, prompt: sections.join("\n\n") };
@@ -225,6 +279,8 @@ export type AlexContextInput = {
   plan: ProjectPlan | null;
   files: FileMap;
   turns: readonly RecentTurn[];
+  /** The last restore, if the turns stop at it (`recentHistory`). */
+  restore?: RestoreNote | null;
   /** Mike's task for this turn. */
   brief: string;
   /** The user's own words for this turn. */
@@ -249,7 +305,8 @@ export function buildAlexContext(input: AlexContextInput): LlmPrompt {
       ),
     );
   }
-  if (input.turns.length > 0) sections.push(section("最近的对话", formatTurns(input.turns)));
+  const history = historySection(input.turns, input.restore);
+  if (history) sections.push(history);
 
   const task = [`Mike 的安排：${input.brief}`, `用户原话：${input.userMessage}`];
   if (isNewProject) {

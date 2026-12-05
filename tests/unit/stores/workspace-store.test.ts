@@ -393,7 +393,7 @@ describe("versions", () => {
 
   it("viewing an older version shows its files without touching the current ones", () => {
     const before = { ...atV2(), tab: "versions" as const, selectedPath: "js/app.js" };
-    const state = viewVersion(before, { version: version(1), files: V1_FILES });
+    const state = viewVersion(before, { version: version(1), files: V1_FILES, plan: null });
 
     expect(shownVersion(state)?.number).toBe(1);
     expect(shownFiles(state)).toBe(V1_FILES);
@@ -407,7 +407,7 @@ describe("versions", () => {
   });
 
   it("a run's draft is not shown over a viewed version", () => {
-    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES, plan: null });
     const withDraft: WorkspaceState = {
       ...viewing,
       draft: { files: { "js/new.js": "x" }, complete: {}, deleted: [], writingPath: "js/new.js" },
@@ -416,19 +416,19 @@ describe("versions", () => {
   });
 
   it("viewing the current version, or going back, shows the current one", () => {
-    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES, plan: null });
     expect(exitViewing(viewing).viewing).toBeNull();
-    expect(viewVersion(viewing, { version: version(2), files: V2_FILES }).viewing).toBeNull();
+    expect(viewVersion(viewing, { version: version(2), files: V2_FILES, plan: null }).viewing).toBeNull();
     expect(shownFiles(exitViewing(viewing))).toBe(V2_FILES);
   });
 
   it("sending a message or a fix ends the view", () => {
-    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES, plan: null });
     expect(beginRun(viewing, { trigger: "message", message: "改一下" }, now).viewing).toBeNull();
   });
 
   it("a restore makes the copy current, lists it and shows its card", () => {
-    const viewing = { ...viewVersion(atV2(), { version: version(1), files: V1_FILES }), restoringId: "v1" };
+    const viewing = { ...viewVersion(atV2(), { version: version(1), files: V1_FILES, plan: null }), restoringId: "v1" };
     const restored: VersionDTO = { ...version(3), source: "restore", summary: "恢复自 v1" };
     const card = message({
       id: "card-3",
@@ -442,6 +442,7 @@ describe("versions", () => {
     const result: RestoreResultDTO = {
       version: restored,
       files: V1_FILES,
+      plan: null,
       project: { ...project, currentVersionId: "v3" },
       message: card,
     };
@@ -458,11 +459,11 @@ describe("versions", () => {
   });
 
   it("a snapshot keeps a view of a version that is still older, and ends one that became current", () => {
-    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES });
+    const viewing = viewVersion(atV2(), { version: version(1), files: V1_FILES, plan: null });
     const same = workspace({ version: version(2), files: V2_FILES, versions: [version(2), version(1)] });
     expect(applySnapshot(viewing, same).viewing?.version.number).toBe(1);
 
-    const viewingV2 = { ...atV2(), viewing: { version: version(2), files: V2_FILES } };
+    const viewingV2 = { ...atV2(), viewing: { version: version(2), files: V2_FILES, plan: null } };
     const nowCurrent = workspace({ version: version(2), files: V2_FILES, versions: [version(2), version(1)] });
     expect(applySnapshot(viewingV2, nowCurrent).viewing).toBeNull();
 
@@ -539,6 +540,7 @@ describe("narrow screens: one pane at a time (SPEC §1.2)", () => {
     const state = versionRestored(fresh(), {
       version: version(2),
       files: { "index.html": "y" },
+      plan: null,
       project,
       message: message({ id: "card", role: "system", kind: "version" }),
     });

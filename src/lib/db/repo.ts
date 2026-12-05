@@ -68,13 +68,18 @@ export type NewMessage = {
   createdAt: Date;
 };
 
+/** The plan is not patched: it only changes together with the current version (`commitVersion`). */
 export type ProjectPatch = {
   title?: string;
   icon?: string | null;
-  plan?: ProjectPlan;
 };
 
-export type VersionWithFiles = { version: VersionDTO; files: Record<string, string> };
+export type VersionWithFiles = {
+  version: VersionDTO;
+  files: Record<string, string>;
+  /** The version's plan snapshot; null for versions stored before migration 0002. */
+  plan: ProjectPlan | null;
+};
 
 export type RunTrigger = "message" | "fix";
 export type FinalRunStatus = "succeeded" | "failed" | "cancelled";
@@ -132,6 +137,7 @@ export type CommitVersionInput = {
     issues: Issue[] | null;
     createdAt: Date;
   };
+  /** Stored as the version's snapshot and as the project's current plan (SPEC §3). */
   plan: ProjectPlan;
   /** Alex's message and the version card, or just the card for a restore. */
   messages: NewMessage[];
@@ -247,7 +253,7 @@ export function toMessageDTO(row: Message | NewMessage): MessageDTO {
   };
 }
 
-export function toVersionDTO(row: Omit<Version, "files">): VersionDTO {
+export function toVersionDTO(row: Omit<Version, "files" | "plan">): VersionDTO {
   return {
     id: row.id,
     projectId: row.projectId,
@@ -448,7 +454,7 @@ export function createRepo(db: Db): Repo {
         .from(versions)
         .where(and(eq(versions.id, versionId), eq(versions.projectId, projectId)))
         .limit(1);
-      return row ? { version: toVersionDTO(row), files: row.files } : null;
+      return row ? { version: toVersionDTO(row), files: row.files, plan: row.plan } : null;
     },
 
     async listVersions(projectId) {
@@ -566,6 +572,7 @@ export function createRepo(db: Db): Repo {
             summary: version.summary,
             source: version.source,
             issues: version.issues,
+            plan: input.plan,
             createdAt: version.createdAt,
           })
           .returning(),

@@ -13,6 +13,7 @@ import { createMockLlm, MOCK_KEYWORDS } from "@/lib/llm/mock";
 import { MOCK_APP_FILES, MOCK_APP_JS_RUNTIME_ERROR } from "@/lib/llm/mock-app";
 import { LlmError, type Llm } from "@/lib/llm/types";
 import { MAX_FILES } from "@/lib/runtime/contract";
+import { restoreVersion } from "@/lib/versions";
 import { staticCheck } from "@/lib/runtime/static-check";
 import type { ActivityStep, MessageDTO, ProjectDTO, RunEvent } from "@/lib/sse/events";
 
@@ -52,6 +53,8 @@ type Options = {
   /** Milliseconds from the start of the run to the soft timeout. */
   deadlineIn?: number;
   runId?: string;
+  /** Where the run's clock starts; runs in sequence need increasing ones. */
+  clockStart?: string;
 };
 
 /** Starts a run and returns at once, so a test can act while it is going on. */
@@ -66,7 +69,7 @@ async function launch(options: Options): Promise<Launched> {
   const runId = options.runId ?? RUN_ID;
 
   // A clock that moves 10 ms every time it is read.
-  let time = Date.parse("2026-06-01T08:00:00.000Z");
+  let time = Date.parse(options.clockStart ?? "2026-06-01T08:00:00.000Z");
   const now = () => (time += 10);
   let ids = 0;
 
@@ -109,7 +112,8 @@ async function launch(options: Options): Promise<Launched> {
         events.push(event);
         options.onEvent?.(event, controller);
       },
-      newId: () => `id-${++ids}`,
+      // Unique across runs, so that runs in sequence can share a repo.
+      newId: () => `${runId}-id-${++ids}`,
       now,
       deadline: options.deadlineIn === undefined ? undefined : startedAt + options.deadlineIn,
       log: (line) => logs.push(line),
@@ -275,8 +279,10 @@ describe("executeRun: create", () => {
     const { events, outcome } = await run({ llm: instantMock() });
     const updates = events.filter((e) => e.type === "project.updated");
     expect(updates[0].project).toMatchObject({ title: "记账本", icon: "💰" });
-    expect(updates[0].project.plan?.requirements).toHaveLength(5);
+    // The plan only arrives with the version (SPEC §5.3).
+    expect(updates[0].project).not.toHaveProperty("plan");
     expect(updates.at(-1)?.project.currentVersionId).toBe(outcome.versionId);
+    expect(updates.at(-1)?.project.plan?.requirements).toHaveLength(5);
 
     const created = events.find((e) => e.type === "version.created");
     expect(created?.files).toEqual(MOCK_APP_FILES);
@@ -392,8 +398,7 @@ const SEED_PLAN: ProjectPlan = {
 async function projectWithVersion(files: Record<string, string> = GOOD_FILES) {
   const repo = new FakeRepo();
   const seeded = repo.seedProject({ title: "原来的标题" });
-  repo.seedVersion(seeded.id, files);
-  await repo.updateProject(seeded.id, { plan: SEED_PLAN });
+  repo.seedVersion(seeded.id, files, 1, undefined, SEED_PLAN);
   const project = (await repo.getProjectForOwner(seeded.id, "owner-1")) as ProjectDTO;
   return { repo, project };
 }
@@ -493,6 +498,27 @@ describe("executeRun: edit", () => {
     expect(repo.projects.get(project.id)?.plan).toEqual(SEED_PLAN);
   });
 
+  it("a stopped edit leaves the plan as it was, although Mike had replied", async () => {
+    const { repo, project } = await projectWithVersion();
+    const llm = scriptedLlm({
+      mike: { ...EDIT_DECISION, requirements: ["专注结束后自动休息"], targetFiles: null },
+      alex: [{ text: alexReply({ "js/app.js": GREEN_APP }) }],
+    });
+    const { outcome } = await run({
+      llm,
+      repo,
+      project,
+      message: "增加休息计时",
+      onEvent: (event, controller) => {
+        if (event.type === "file.completed") controller.abort();
+      },
+    });
+
+    expect(outcome.status).toBe("cancelled");
+    expect(repo.projects.get(project.id)?.plan).toEqual(SEED_PLAN);
+    expect((await repo.listMessages(project.id)).some((m) => m.agent === "mike")).toBe(true);
+  });
+
   it("the earlier turns reach Alex as well as Mike", async () => {
     const { repo, project } = await projectWithVersion();
     const first = scriptedLlm({
@@ -511,6 +537,149 @@ describe("executeRun: edit", () => {
     expect(second.calls[0].prompt).toContain("当前是 v2");
     expect(second.calls[1].prompt).toContain("1. 用户：把文字改成绿色\n   结果：文字改成了绿色。");
     expect(repo.versions.get(outcome.versionId ?? "")?.version.number).toBe(3);
+  });
+});
+
+describe("executeRun: after a restore (regression, 2026-12-04)", () => {
+  // In the online acceptance run, v2 made the app green, a restore went back
+  // to v1, and a later, unrelated edit made it green again: the plan still
+  // held v2's requirement and Alex added it back.
+  const INDEX = '<!doctype html>\n<html><head><link rel="stylesheet" href="css/style.css"></head><body><p id="out"></p><script src="js/app.js"></script></body></html>';
+  const RED = ":root { --primary: #ef4444; }";
+  const GREEN = ":root { --primary: #22c55e; }";
+  const BROKEN_APP = `window.__selfTest.run();\n${GOOD_APP}`;
+  const BREAK = "专注结束后自动开始 5 分钟休息";
+
+  const edit = (requirements: string[], brief: string) =>
+    ({ ...EDIT_DECISION, requirements, brief, targetFiles: null }) as const;
+
+  /** Runs in sequence, each a minute after the one before. */
+  function session() {
+    const repo = new FakeRepo();
+    repo.seedProject();
+    let minute = 0;
+    const at = () => new Date(Date.parse("2026-12-04T08:00:00.000Z") + ++minute * 60_000).toISOString();
+    const current = () => repo.projects.get("project-1") as ProjectDTO;
+    return {
+      repo,
+      current,
+      send: (llm: Llm, options: Omit<Options, "llm" | "repo" | "project" | "runId" | "clockStart"> = {}) =>
+        run({ llm, repo, project: current(), runId: `run-${minute + 1}`, clockStart: at(), ...options }),
+      restore: async (number: number) => {
+        const target = [...repo.versions.values()].find(({ version }) => version.number === number);
+        const outcome = await restoreVersion(repo, {
+          project: current(),
+          versionId: target?.version.id ?? "",
+          now: new Date(at()),
+          newId: () => `restore-${minute}`,
+        });
+        if (!outcome.ok) throw new Error(outcome.message);
+      },
+    };
+  }
+
+  /** v1 red, v2 green with a requirement for it, a question, then a restore to v1 (v3). */
+  async function greenThenRestored() {
+    const s = session();
+    await s.send(
+      scriptedLlm({
+        mike: {
+          title: "番茄钟",
+          requirements: ["可以设置专注时长", "统计今天完成的番茄数"],
+          files: [
+            { path: "index.html", purpose: "页面" },
+            { path: "css/style.css", purpose: "样式" },
+            { path: "js/app.js", purpose: "逻辑" },
+          ],
+        },
+        alex: [{ text: alexReply({ "index.html": INDEX, "css/style.css": RED, "js/app.js": GOOD_APP }) }],
+      }),
+      { message: "做一个番茄钟" },
+    );
+    await s.send(
+      scriptedLlm({
+        mike: edit(["主色改为绿色"], "把主色改成绿色"),
+        alex: [{ text: alexReply({ "css/style.css": GREEN }, { summary: "主色改成了绿色。" }) }],
+      }),
+      { message: "把主色改成绿色" },
+    );
+    await s.send(
+      scriptedLlm({ mike: { intent: "question", reply: "存在浏览器里。", brief: "", requirements: [], files: null } }),
+      { message: "今日番茄数存在哪里？" },
+    );
+    expect(s.current().plan?.requirements.map((r) => r.text)).toContain("主色改为绿色");
+    await s.restore(1);
+    return s;
+  }
+
+  it("the restore undoes the plan, and the next edit sees neither the undone requirement nor its turn", async () => {
+    const s = await greenThenRestored();
+    expect(s.current().plan?.requirements.map((r) => r.text)).toEqual(["可以设置专注时长", "统计今天完成的番茄数"]);
+
+    const llm = scriptedLlm({
+      mike: edit([BREAK], "增加休息计时"),
+      alex: [{ text: alexReply({ "js/app.js": `${GOOD_APP}\n// break` }, { summary: "增加了休息计时。" }) }],
+    });
+    const { outcome } = await s.send(llm, { message: "增加休息计时" });
+
+    const [mikeCall, alexCall] = llm.calls;
+    for (const call of [mikeCall, alexCall]) {
+      expect(call.prompt).not.toContain("绿色");
+      expect(call.prompt).not.toContain("今日番茄数存在哪里");
+      expect(call.prompt).toContain("## 最近的对话\n用户已恢复到 v1，v1 之后的修改已撤销。\n\n");
+    }
+    const stored = s.repo.versions.get(outcome.versionId ?? "");
+    expect(stored?.version.number).toBe(4);
+    expect(stored?.plan?.requirements.map((r) => r.text)).toEqual(["可以设置专注时长", "统计今天完成的番茄数", BREAK]);
+    expect(s.current().plan).toEqual(stored?.plan);
+    expect(stored?.files["css/style.css"]).toBe(RED);
+  });
+
+  it("replays the acceptance session: error, fix, a stopped edit, and the same edit again", async () => {
+    const s = await greenThenRestored();
+    await s.send(
+      scriptedLlm({
+        mike: edit([], "在主脚本第一行加 window.__selfTest.run();，其他不改"),
+        alex: [{ text: alexReply({ "js/app.js": BROKEN_APP }, { summary: "在 js/app.js 第一行加了自测调用。" }) }],
+      }),
+      { message: "为了测试错误修复功能，请在主脚本文件的第一行加上 window.__selfTest.run();" },
+    );
+    await s.send(scriptedLlm({ alex: [{ text: alexReply({ "js/app.js": GOOD_APP }, { summary: "去掉了自测调用。" }) }] }), {
+      request: {
+        trigger: "fix",
+        issues: [{ kind: "runtime", message: "Uncaught TypeError: (reading 'run')", file: "js/app.js", line: 1 }],
+      },
+    });
+    const stopped = await s.send(
+      scriptedLlm({ mike: edit([BREAK], "增加休息计时"), alex: [{ text: alexReply({ "js/app.js": GOOD_APP }) }] }),
+      {
+        message: "增加休息计时",
+        onEvent: (event, controller) => {
+          if (event.type === "file.completed") controller.abort();
+        },
+      },
+    );
+    expect(stopped.outcome.status).toBe("cancelled");
+    expect(s.current().plan?.requirements.map((r) => r.text)).not.toContain(BREAK);
+
+    const llm = scriptedLlm({
+      mike: edit([BREAK], "增加休息计时"),
+      alex: [{ text: alexReply({ "js/app.js": `${GOOD_APP}\n// break` }, { summary: "增加了休息计时。" }) }],
+    });
+    const { outcome } = await s.send(llm, { message: "增加休息计时" });
+
+    const [mikeCall, alexCall] = llm.calls;
+    for (const call of [mikeCall, alexCall]) {
+      expect(call.prompt).not.toContain("绿色");
+      // Two turns since the restore: the error and the fix. The stopped run is not one.
+      expect(call.prompt).toContain("用户已恢复到 v1，v1 之后的修改已撤销。\n1. 用户：为了测试错误修复功能");
+      expect(call.prompt).toContain("2. 用户：请修复以下 1 个问题");
+      expect(call.prompt).not.toContain("3. 用户：");
+      expect(call.prompt).not.toContain("没有改动代码");
+    }
+    const stored = s.repo.versions.get(outcome.versionId ?? "");
+    expect(stored?.version.number).toBe(6);
+    expect(stored?.plan?.requirements.map((r) => r.text)).not.toContain("主色改为绿色");
   });
 });
 
@@ -880,6 +1049,16 @@ describe("executeRun: failures", () => {
     });
   });
 
+  it("a failed first generation leaves the project without a plan", async () => {
+    const llm = scriptedLlm({ alex: [{ text: "", fail: new LlmError("模型服务暂时不可用", { retryable: true }) }] });
+    const { repo, outcome } = await run({ llm });
+    expect(outcome.status).toBe("failed");
+    const saved = repo.projects.get("project-1");
+    expect(saved?.title).toBe("测试应用");
+    expect(saved?.plan).toBeNull();
+    expect(saved?.currentVersionId).toBeNull();
+  });
+
   it("reports a model error from Mike", async () => {
     const llm = scriptedLlm({ mike: new LlmError("模型服务繁忙，请稍后再试。", { retryable: true, status: 429 }) });
     const { repo, events, outcome } = await run({ llm });
@@ -960,8 +1139,9 @@ describe("executeRun: stopping", () => {
     await expectStopped(harness, ["text", "plan"]);
     expect(completed(harness.events, "alex")).toBeUndefined();
     expect(completed(harness.events, "mike")).toBeDefined();
-    // The plan Mike stored before the stop is kept.
+    // The name Mike gave is kept, but no plan: that only comes with a version.
     expect(harness.repo.projects.get("project-1")?.title).toBe("记账本");
+    expect(harness.repo.projects.get("project-1")?.plan).toBeNull();
     expect(harness.repo.runs.get(RUN_ID)?.tokensIn).toBeGreaterThan(0);
   });
 

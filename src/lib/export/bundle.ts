@@ -1,3 +1,4 @@
+import type { ProjectPlan } from "@/lib/agents/schemas";
 import { ENTRY_FILE, VENDOR_SCRIPTS } from "@/lib/runtime/contract";
 import { slugBase } from "@/lib/slug";
 
@@ -14,10 +15,8 @@ export type ExportInput = {
   /** The project's slug if it was ever published; else the name comes from the title. */
   slug: string | null;
   version: { number: number; summary: string };
-  /** The current version's number. The plan only describes that one. */
-  currentNumber: number | null;
-  /** The project's requirements, from its plan. */
-  requirements: readonly string[];
+  /** What the README lists as requirements; see `pickRequirements`. */
+  requirements: ExportRequirements;
   files: Readonly<Record<string, string>>;
   now: Date;
   /** Where the app was made, e.g. "https://atoms-demo-alpha.vercel.app". */
@@ -34,6 +33,28 @@ export type ExportBundle = {
   vendor: Record<string, string>;
   readmePath: string;
 };
+
+export type ExportRequirements = {
+  items: readonly string[];
+  /** True when the version has no plan of its own and these are the project's current ones. */
+  fromCurrentPlan: boolean;
+};
+
+/**
+ * The version's own requirements, from its plan snapshot (SPEC §9). A version
+ * stored before plans were kept per version has none: then the project's
+ * current requirements, which the README marks as such.
+ */
+export function pickRequirements(
+  versionPlan: ProjectPlan | null,
+  currentPlan: ProjectPlan | null,
+): ExportRequirements {
+  const plan = versionPlan ?? currentPlan;
+  return {
+    items: plan?.requirements.map((requirement) => requirement.text) ?? [],
+    fromCurrentPlan: versionPlan === null,
+  };
+}
 
 export const README_FILE = "README.md";
 /** The README's name when the app already has a README.md of its own. */
@@ -92,7 +113,7 @@ export function exportReadme(
   appPaths: readonly string[],
   libraries: readonly string[],
 ): string {
-  const { title, version, currentNumber, requirements, now, siteUrl } = input;
+  const { title, version, requirements, now, siteUrl } = input;
   const lines: string[] = [
     `# ${title || "未命名应用"}`,
     "",
@@ -103,16 +124,16 @@ export function exportReadme(
   if (version.summary.trim()) lines.push(`- 版本说明：${version.summary.trim().replace(/\s+/g, " ")}`);
   lines.push(`- 导出时间：${formatTime(now)}`, "", "## 需求清单", "");
 
-  if (requirements.length === 0) {
+  if (requirements.items.length === 0) {
     lines.push("（这个项目没有记录需求清单。）");
   } else {
-    requirements.forEach((text, index) => lines.push(`${index + 1}. ${text}`));
-  }
-  if (currentNumber !== null && currentNumber !== version.number) {
-    lines.push(
-      "",
-      `> 这是 v${version.number} 的代码，需求清单来自项目当前的计划（当前版本 v${currentNumber}），可能和这个版本不完全一致。`,
-    );
+    requirements.items.forEach((text, index) => lines.push(`${index + 1}. ${text}`));
+    if (requirements.fromCurrentPlan) {
+      lines.push(
+        "",
+        `> v${version.number} 没有保存当时的需求清单，上面列的是项目当前的需求清单，可能和这个版本不完全一致。`,
+      );
+    }
   }
 
   lines.push(

@@ -4,7 +4,7 @@ import { useCallback } from "react";
 import { toast } from "sonner";
 
 import { useVersions, VersionLoadError } from "@/hooks/use-versions";
-import { planExport } from "@/lib/export/bundle";
+import { pickRequirements, planExport } from "@/lib/export/bundle";
 import { buildZip, downloadBlob, fetchVendor, ZIP_OPTIONS } from "@/lib/export/zip";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 
@@ -26,14 +26,13 @@ export function useExport(): (versionId: string) => Promise<void> {
       if (store.getState().exportingId !== null) return;
       store.getState().setExporting(versionId);
       try {
-        const { version, files } = await loadFiles(versionId);
+        const { version, files, plan } = await loadFiles(versionId);
         const state = store.getState();
         const bundle = planExport({
           title: state.project.title,
           slug: state.project.slug,
           version,
-          currentNumber: state.version?.number ?? null,
-          requirements: state.project.plan?.requirements.map((requirement) => requirement.text) ?? [],
+          requirements: pickRequirements(plan, state.project.plan),
           files,
           now: new Date(),
           siteUrl: window.location.origin,

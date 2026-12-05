@@ -1,7 +1,8 @@
 import "server-only";
 
 import { mergePlan } from "@/lib/agents/plan";
-import { isUniqueViolation, type NewMessage, type Repo } from "@/lib/db/repo";
+import type { ProjectPlan } from "@/lib/agents/schemas";
+import { isUniqueViolation, type NewMessage, type Repo, type VersionWithFiles } from "@/lib/db/repo";
 import type { ProjectDTO, RestoreResultDTO } from "@/lib/sse/events";
 
 /**
@@ -28,6 +29,16 @@ export type RestoreInput = {
 
 export const restoredSummary = (number: number) => `恢复自 v${number}`;
 
+/**
+ * The plan goes back with the files (SPEC §9): otherwise a requirement of an
+ * undone edit stays in the plan, and the next edit adds it back. A version
+ * stored before plans were kept per version has none: then the current plan
+ * stays, with its file list synced to the restored files.
+ */
+function restoredPlan(source: VersionWithFiles, project: ProjectDTO): ProjectPlan {
+  return mergePlan(source.plan ?? project.plan, null, Object.keys(source.files));
+}
+
 export async function restoreVersion(repo: Repo, input: RestoreInput): Promise<RestoreOutcome> {
   const { project } = input;
   const now = input.now ?? new Date();
@@ -53,7 +64,7 @@ export async function restoreVersion(repo: Repo, input: RestoreInput): Promise<R
     agent: null,
     kind: "version",
     content: summary,
-    data: { type: "version", versionId, number, source: "restore" },
+    data: { type: "version", versionId, number, source: "restore", restoredFrom: source.version.number },
     steps: null,
     meta: null,
     createdAt: now,
@@ -73,7 +84,7 @@ export async function restoreVersion(repo: Repo, input: RestoreInput): Promise<R
         issues: source.version.issues,
         createdAt: now,
       },
-      plan: mergePlan(project.plan, null, Object.keys(source.files)),
+      plan: restoredPlan(source, project),
       messages: [card],
       totals: null,
     });
@@ -82,6 +93,7 @@ export async function restoreVersion(repo: Repo, input: RestoreInput): Promise<R
       result: {
         version: committed.version,
         files: source.files,
+        plan: committed.project.plan,
         project: committed.project,
         message: committed.messages[0],
       },

@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { exportName, FALLBACK_README_FILE, planExport, README_FILE, type ExportInput } from "@/lib/export/bundle";
+import type { ProjectPlan } from "@/lib/agents/schemas";
+import {
+  exportName,
+  FALLBACK_README_FILE,
+  pickRequirements,
+  planExport,
+  README_FILE,
+  type ExportInput,
+} from "@/lib/export/bundle";
 
 const APP_JS = 'window.App = {}; const lib = "/vendor/chart.js"; // not a reference\n';
 
@@ -8,8 +16,7 @@ const input = (overrides: Partial<ExportInput> = {}): ExportInput => ({
   title: "记账本",
   slug: "app-x7k2m9",
   version: { number: 3, summary: "把主色换成绿色" },
-  currentNumber: 3,
-  requirements: ["记录每一笔收入和支出", "显示合计"],
+  requirements: { items: ["记录每一笔收入和支出", "显示合计"], fromCurrentPlan: false },
   files: {
     "index.html":
       '<!doctype html><html><head><script src="/vendor/tailwind.js"></script><link rel="stylesheet" href="styles.css"></head>' +
@@ -20,6 +27,25 @@ const input = (overrides: Partial<ExportInput> = {}): ExportInput => ({
   now: new Date(2026, 11, 4, 19, 5),
   siteUrl: "https://atoms-demo-alpha.vercel.app",
   ...overrides,
+});
+
+const planOf = (...texts: string[]): ProjectPlan => ({
+  requirements: texts.map((text, index) => ({ id: `R${index + 1}`, text })),
+  files: [],
+});
+
+describe("pickRequirements", () => {
+  it("takes the version's own plan, even when the project's has moved on", () => {
+    expect(pickRequirements(planOf("显示版本号"), planOf("显示版本号", "主色改为绿色"))).toEqual({
+      items: ["显示版本号"],
+      fromCurrentPlan: false,
+    });
+  });
+
+  it("falls back to the current plan for a version without one", () => {
+    expect(pickRequirements(null, planOf("显示合计"))).toEqual({ items: ["显示合计"], fromCurrentPlan: true });
+    expect(pickRequirements(null, null)).toEqual({ items: [], fromCurrentPlan: true });
+  });
 });
 
 describe("exportName", () => {
@@ -111,15 +137,19 @@ describe("the README", () => {
     expect(listed).toEqual(["index.html", "js/app.js", "styles.css", "vendor/lucide.js", "vendor/tailwind.js"]);
   });
 
-  it("says when the requirements belong to a later version", () => {
-    expect(planExport(input()).files["README.md"]).not.toContain("当前版本 v");
-    const older = planExport(input({ version: { number: 1, summary: "" }, currentNumber: 3 })).files["README.md"];
-    expect(older).toContain("这是 v1 的代码，需求清单来自项目当前的计划（当前版本 v3）");
+  it("says when the requirements are the project's current ones, not the version's", () => {
+    expect(planExport(input()).files["README.md"]).not.toContain("当前的需求清单");
+    const older = planExport(
+      input({ version: { number: 1, summary: "" }, requirements: { items: ["显示合计"], fromCurrentPlan: true } }),
+    ).files["README.md"];
+    expect(older).toContain("1. 显示合计\n\n> v1 没有保存当时的需求清单，上面列的是项目当前的需求清单");
     expect(older).not.toContain("版本说明");
   });
 
   it("copes with no requirements and no title", () => {
-    const readme = planExport(input({ requirements: [], title: "" })).files["README.md"];
+    const readme = planExport(input({ requirements: { items: [], fromCurrentPlan: true }, title: "" })).files[
+      "README.md"
+    ];
     expect(readme).toContain("# 未命名应用");
     expect(readme).toContain("（这个项目没有记录需求清单。）");
   });

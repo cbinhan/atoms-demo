@@ -68,8 +68,11 @@ export type MessageData =
       versionNumber: number | null;
       issues: Issue[];
     }
-  /** Version card. */
-  | { type: "version"; versionId: string; number: number; source: VersionSource }
+  /**
+   * Version card. `restoredFrom` is the number of the version a restore
+   * copied; cards stored before it existed lack it.
+   */
+  | { type: "version"; versionId: string; number: number; source: VersionSource; restoredFrom?: number }
   /** Error card. `request` is what a retry sends again. */
   | { type: "error"; code: RunErrorCode; retryable: boolean; request: RunRequest | null }
   /** A short system note. */
@@ -140,7 +143,12 @@ export type WorkspaceDTO = {
 };
 
 /** `GET /api/projects/:id/versions/:vid`. */
-export type VersionFilesDTO = { version: VersionDTO; files: Record<string, string> };
+export type VersionFilesDTO = {
+  version: VersionDTO;
+  files: Record<string, string>;
+  /** The plan the version was built to; null for one stored before plans were kept per version. */
+  plan: ProjectPlan | null;
+};
 
 /** `POST /api/projects/:id/versions/:vid/restore`: the new version and its card. */
 export type RestoreResultDTO = VersionFilesDTO & { project: ProjectDTO; message: MessageDTO };

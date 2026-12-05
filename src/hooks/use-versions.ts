@@ -38,8 +38,9 @@ export class VersionController {
    * from the cache or the server. Rejects with text to show the user.
    */
   loadFiles = async (versionId: string): Promise<VersionFilesDTO> => {
-    const { version, files } = this.store.getState();
-    if (version?.id === versionId) return { version, files };
+    const { version, files, project } = this.store.getState();
+    // The current version's plan snapshot is the project's plan (SPEC §3).
+    if (version?.id === versionId) return { version, files, plan: project.plan };
     const cached = this.cache.get(versionId);
     if (cached) return cached;
 
@@ -105,7 +106,7 @@ export class VersionController {
         return;
       }
       const result = (await response.json()) as RestoreResultDTO;
-      this.cache.set(result.version.id, { version: result.version, files: result.files });
+      this.cache.set(result.version.id, { version: result.version, files: result.files, plan: result.plan });
       this.generation++;
       this.store.getState().versionRestored(result);
       toast.success(`已${result.version.summary}，当前为 v${result.version.number}`);

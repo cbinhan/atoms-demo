@@ -1,3 +1,4 @@
+import type { ProjectPlan } from "@/lib/agents/schemas";
 import type {
   CommitVersionInput,
   CommitVersionResult,
@@ -107,8 +108,18 @@ export class FakeRepo implements Repo {
     return { ...this.strip(project) };
   }
 
-  /** Adds a version directly and makes it current. */
-  seedVersion(projectId: string, files: Record<string, string>, number = 1, id?: string): VersionDTO {
+  /**
+   * Adds a version directly and makes it current. With `plan`, that is its
+   * snapshot and the project's plan; without, it is like a version stored
+   * before plans were kept per version, and the project's plan is left alone.
+   */
+  seedVersion(
+    projectId: string,
+    files: Record<string, string>,
+    number = 1,
+    id?: string,
+    plan: ProjectPlan | null = null,
+  ): VersionDTO {
     const version: VersionDTO = {
       id: id ?? `seed-version-${number}`,
       projectId,
@@ -118,8 +129,9 @@ export class FakeRepo implements Repo {
       issues: null,
       createdAt: new Date(this.clock).toISOString(),
     };
-    this.versions.set(version.id, { version, files });
+    this.versions.set(version.id, { version, files, plan: structuredClone(plan) });
     this.project(projectId).currentVersionId = version.id;
+    if (plan) this.project(projectId).plan = structuredClone(plan);
     return version;
   }
 
@@ -349,7 +361,7 @@ export class FakeRepo implements Repo {
       issues: input.version.issues,
       createdAt: input.version.createdAt.toISOString(),
     };
-    this.versions.set(version.id, structuredClone({ version, files: input.version.files }));
+    this.versions.set(version.id, structuredClone({ version, files: input.version.files, plan: input.plan }));
     project.currentVersionId = version.id;
     project.plan = structuredClone(input.plan);
     this.touch(project);

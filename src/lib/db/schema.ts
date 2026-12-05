@@ -39,6 +39,7 @@ export const projects = pgTable(
     ownerId: text("owner_id").notNull(),
     title: text("title").notNull().default(""),
     icon: text("icon"),
+    // Always the current version's plan, null without a version (SPEC §3).
     plan: jsonb("plan").$type<ProjectPlan>(),
     // No FK to versions: projects <-> versions would be a circular reference.
     // "Both ids belong to this project" (SPEC §3) is enforced in the repo layer.
@@ -87,6 +88,9 @@ export const versions = pgTable(
     summary: text("summary").notNull().default(""),
     source: text("source", { enum: VERSION_SOURCES }).notNull(),
     issues: jsonb("issues").$type<Issue[]>(),
+    // The plan this version was built to (SPEC §3). Null for versions stored
+    // before migration 0002, except each project's current one.
+    plan: jsonb("plan").$type<ProjectPlan>(),
     createdAt: timestamptz("created_at").notNull().defaultNow(),
   },
   (t) => [unique("versions_project_id_number_unique").on(t.projectId, t.number)],

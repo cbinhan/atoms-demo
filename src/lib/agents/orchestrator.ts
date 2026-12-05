@@ -16,9 +16,10 @@ import {
   buildAlexContext,
   buildMikeContext,
   buildRepairContext,
-  recentTurns,
+  recentHistory,
   type LlmPrompt,
   type RecentTurn,
+  type RestoreNote,
 } from "@/lib/context/builder";
 import type { FinalRunStatus, NewMessage, Repo } from "@/lib/db/repo";
 import { addUsage, LlmError, ZERO_USAGE, type Llm, type LlmUsage } from "@/lib/llm/types";
@@ -214,6 +215,7 @@ type Loaded = {
   files: FileMap;
   versionNumber: number | null;
   turns: RecentTurn[];
+  restore: RestoreNote | null;
 };
 
 async function loadProjectState(state: RunState): Promise<Loaded> {
@@ -226,7 +228,7 @@ async function loadProjectState(state: RunState): Promise<Loaded> {
   return {
     files: current?.files ?? {},
     versionNumber: current?.version.number ?? null,
-    turns: recentTurns(messages, runId),
+    ...recentHistory(messages, runId),
   };
 }
 
@@ -238,8 +240,9 @@ type MikeResult = {
   decision: MikeDecision;
   project: ProjectDTO;
   /**
-   * The plan Alex works to. For an edit it holds the new requirements, but it
-   * is only stored together with the version: a failed edit adds nothing.
+   * The plan Alex works to: a new one for a create, the current one with the
+   * new requirements for an edit. It is only stored together with the
+   * version (SPEC §5.3), so a run that fails or is stopped changes no plan.
    */
   plan: ProjectPlan | null;
 };
@@ -255,6 +258,7 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
     files: loaded.files,
     versionNumber: loaded.versionNumber,
     turns: loaded.turns,
+    restore: loaded.restore,
     userMessage,
   });
 
@@ -282,19 +286,11 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
   if (decision.intent === "create") {
     const title = decision.title ?? project.title;
     const icon = decision.icon ?? project.icon;
-    project = await repo.updateProject(project.id, {
-      title,
-      icon,
-      plan: mergePlan(null, decision, null),
-    });
+    // The name shows before Alex starts; the plan waits for the version.
+    project = await repo.updateProject(project.id, { title, icon });
     emit({
       type: "project.updated",
-      project: {
-        title: project.title,
-        icon: project.icon,
-        plan: project.plan,
-        updatedAt: project.updatedAt,
-      },
+      project: { title: project.title, icon: project.icon, updatedAt: project.updatedAt },
     });
     // A message created after a stop would be dated after the "stopped" note.
     signal.throwIfAborted();
@@ -310,7 +306,7 @@ async function runMike(state: RunState, loaded: Loaded, userMessage: string): Pr
         brief: decision.brief,
       },
     });
-    plan = project.plan;
+    plan = mergePlan(null, decision, null);
   } else {
     // An edit or a question: Mike's reply is all the message has.
     if (decision.intent === "edit") plan = mergePlan(project.plan, decision, null);
@@ -537,6 +533,7 @@ async function runAgents(state: RunState): Promise<string | undefined> {
         plan,
         files: loaded.files,
         turns: loaded.turns,
+        restore: loaded.restore,
         brief: decision.brief,
         userMessage,
         targetFiles: decision.targetFiles,
