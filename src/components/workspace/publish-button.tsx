@@ -15,6 +15,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { requestPublish, type PublishRequest } from "@/hooks/use-publish";
+import { copyText } from "@/lib/copy-text";
 import { publishState, type PublishState } from "@/lib/publish-state";
 import { publicPath } from "@/lib/slug";
 import { useWorkspace, useWorkspaceStore } from "@/stores/workspace-store";
@@ -140,10 +141,9 @@ function PublishPanel({
   const { publishedNumber, currentNumber, outdated } = state;
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(url);
+    if (await copyText(url, inputRef.current)) {
       toast.success("链接已复制");
-    } catch {
+    } else {
       inputRef.current?.select();
       toast.error("没能自动复制，链接已选中，请手动复制");
     }

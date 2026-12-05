@@ -130,7 +130,7 @@ src/
   stores/       workspace-store.ts
   lib/
     env.ts  identity.ts  ratelimit.ts（额度计算，纯函数，前后端共用）  slug.ts（slug 生成与校验，前后端共用）  text.ts
-    redact.ts（日志里的错误文本打码）
+    redact.ts（日志里的错误文本打码）  copy-text.ts（复制到剪贴板：http 下和不提供剪贴板接口的浏览器用 execCommand 兜底）
     api-error.ts（统一错误格式）  api-server.ts（路由共用的小工具：归属检查 findOwnedProject、额度检查）
     workspace.ts（加载工作区数据）
     run-signal.ts（run 的中止信号：客户端断开或软超时）
