@@ -7,7 +7,7 @@ import type { RunErrorCode } from "@/lib/sse/events";
 
 export type ApiErrorBody = { error: { code: RunErrorCode; message: string } };
 
-const STATUS: Record<RunErrorCode, number> = {
+export const ERROR_STATUS: Record<RunErrorCode, number> = {
   validation_error: 400,
   not_found: 404,
   busy: 409,
@@ -18,9 +18,16 @@ const STATUS: Record<RunErrorCode, number> = {
   internal: 500,
 };
 
-export function jsonError(code: RunErrorCode, message: string): Response {
+export function jsonError(
+  code: RunErrorCode,
+  message: string,
+  options: { headers?: Record<string, string> } = {},
+): Response {
   const body: ApiErrorBody = { error: { code, message } };
-  return Response.json(body, { status: STATUS[code], headers: { "Cache-Control": "no-store" } });
+  return Response.json(body, {
+    status: ERROR_STATUS[code],
+    headers: { ...options.headers, "Cache-Control": "no-store" },
+  });
 }
 
 /** Reads an error response of this API; null if the body is something else. */

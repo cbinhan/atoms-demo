@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, desc, eq, gt, isNotNull, lt, max, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNotNull, max, sql, type SQL } from "drizzle-orm";
 
 import type { ProjectPlan } from "@/lib/agents/schemas";
 import { getDb, type Db } from "@/lib/db/client";
@@ -13,6 +13,7 @@ import {
   type Project,
   type Version,
 } from "@/lib/db/schema";
+import { IN_FLIGHT_TOKEN_RESERVE, type QuotaLimits, type QuotaUsage } from "@/lib/ratelimit";
 import type { Issue } from "@/lib/runtime/bridge-messages";
 import type {
   ActiveRunDTO,
@@ -42,6 +43,15 @@ import type {
 /** A run still `running` after this long is dead (SPEC §3). */
 export const ZOMBIE_RUN_AFTER_MS = 6 * 60 * 1000;
 
+/** The error card left in the chat of a run that died without a word. */
+export const ZOMBIE_RUN_TEXT = "这次生成意外中断了，没有完成。";
+
+/**
+ * Key of the transaction-level advisory lock that serialises run starts
+ * (SPEC §10). Any constant works; it only has to be the same everywhere.
+ */
+const RUN_START_LOCK_KEY = 7_204_311;
+
 const MAX_LISTED_PROJECTS = 100;
 
 export type NewMessage = {
@@ -69,6 +79,19 @@ export type VersionWithFiles = { version: VersionDTO; files: Record<string, stri
 export type RunTrigger = "message" | "fix";
 export type FinalRunStatus = "succeeded" | "failed" | "cancelled";
 
+/** Counts runs and tokens of the current quota day (SPEC §10). */
+export type QuotaUsageInput = {
+  /** Null for a browser without an id: it has started nothing. */
+  ownerId: string | null;
+  ipHash: string;
+  /** Start of the quota day. */
+  since: Date;
+  now: Date;
+};
+
+/** The limits a new run must still be within when it is inserted. */
+export type RunQuotaGuard = { limits: QuotaLimits; since: Date };
+
 export type StartRunInput = {
   runId: string;
   projectId: string;
@@ -78,12 +101,20 @@ export type StartRunInput = {
   /** Stored together with the run; null for a run without a user message. */
   userMessage: NewMessage | null;
   now: Date;
+  /**
+   * Checked again by the database at the moment of insertion, under a lock
+   * that serialises run starts. Null only where no quota applies (tests).
+   */
+  quota: RunQuotaGuard | null;
 };
 
 export type StartRunResult =
   | { ok: true; userMessage: MessageDTO | null }
-  /** The project already has a running run. */
-  | { ok: false; reason: "busy" };
+  /**
+   * `busy`: the project already has a running run. `quota`: the quota ran
+   * out between the caller's check and the insert (a concurrent start).
+   */
+  | { ok: false; reason: "busy" | "quota" };
 
 export type RunTotals = { tokensIn: number; tokensOut: number; finishedAt: Date };
 
@@ -147,8 +178,19 @@ export interface Repo {
   nextVersionNumber(projectId: string): Promise<number>;
 
   getActiveRun(projectId: string, now: Date): Promise<ActiveRunDTO | null>;
-  /** Creates the run and stores the user's message, unless one is running. */
+  /** Runs and tokens used since `since`, for the quota (SPEC §10). */
+  getQuotaUsage(input: QuotaUsageInput): Promise<QuotaUsage>;
+  /**
+   * Creates the run and stores the user's message, unless one is running or
+   * the quota has run out. Also fails every zombie run of the site.
+   */
   startRun(input: StartRunInput): Promise<StartRunResult>;
+  /**
+   * Marks runs still `running` after `ZOMBIE_RUN_AFTER_MS` as failed and
+   * leaves an error card in their chat (SPEC §3): of one project, or of the
+   * whole site. Returns how many it failed.
+   */
+  sweepZombieRuns(input: { now: Date; projectId?: string }): Promise<number>;
   /**
    * Stores a new version, makes it current, stores the messages that announce
    * it and, for a run, marks the run succeeded, all or nothing. A version
@@ -226,6 +268,86 @@ export function isUniqueViolation(error: unknown): boolean {
   }
   return false;
 }
+
+// ---------------------------------------------------------------------------
+// SQL shared by the quota check and the guarded insert
+// ---------------------------------------------------------------------------
+
+const ts = (date: Date) => sql`${date.toISOString()}::timestamptz`;
+
+/**
+ * One row of usage since the start of the quota day. The same query feeds
+ * `getQuotaUsage`, whose result `checkQuota` judges, and the guarded insert
+ * of `startRun`, so both count the same way. Raw SQL: the guarded insert
+ * needs it as a subquery inside `INSERT … SELECT`.
+ */
+function quotaUsageSql({ ownerId, ipHash, since, now }: QuotaUsageInput): SQL {
+  const freshAfter = new Date(now.getTime() - ZOMBIE_RUN_AFTER_MS);
+  return sql`select
+      count(*) filter (where owner_id = ${ownerId})::int as owner_runs,
+      count(*) filter (where ip_hash = ${ipHash})::int as ip_runs,
+      coalesce(sum(tokens_in + tokens_out), 0)::bigint as tokens,
+      count(*) filter (where status = 'running' and started_at > ${ts(freshAfter)})::int as in_flight
+    from runs
+    where started_at >= ${ts(since)}`;
+}
+
+/** The rule of `checkQuota`, as a condition on the row of `quotaUsageSql`. */
+function withinQuotaSql(limits: QuotaLimits): SQL {
+  return sql`usage.owner_runs < ${limits.runsPerOwner}
+    and usage.ip_runs < ${limits.runsPerIp}
+    and usage.tokens + usage.in_flight * ${IN_FLIGHT_TOKEN_RESERVE} < ${limits.dailyTokenBudget}`;
+}
+
+type QuotaUsageRow = { owner_runs: unknown; ip_runs: unknown; tokens: unknown; in_flight: unknown };
+
+function toQuotaUsage(row: QuotaUsageRow | undefined): QuotaUsage {
+  return {
+    ownerRuns: Number(row?.owner_runs ?? 0),
+    ipRuns: Number(row?.ip_runs ?? 0),
+    tokens: Number(row?.tokens ?? 0),
+    inFlightRuns: Number(row?.in_flight ?? 0),
+  };
+}
+
+/**
+ * Fails the zombie runs and, in the same statement, writes one error card
+ * per run it failed. Only the statement that flips a run from `running`
+ * writes its card: a second sweep at the same moment waits for the first
+ * one's row lock, then finds the run no longer running. The card can retry
+ * a message run with the user's original text; a fix run's issues are not
+ * stored, so that card has no retry.
+ */
+function sweepZombiesSql(now: Date, projectId?: string): SQL {
+  const cutoff = new Date(now.getTime() - ZOMBIE_RUN_AFTER_MS);
+  const scope = projectId ? sql`and project_id = ${projectId}::uuid` : sql``;
+  return sql`with swept as (
+      update runs
+      set status = 'failed', error = 'no result within 6 minutes', finished_at = ${ts(now)}
+      where status = 'running' and started_at < ${ts(cutoff)} ${scope}
+      returning id, project_id, "trigger"
+    )
+    insert into messages (project_id, run_id, role, kind, content, data, created_at)
+    select
+      s.project_id, s.id, 'system', 'error', ${ZOMBIE_RUN_TEXT},
+      jsonb_build_object(
+        'type', 'error',
+        'code', 'internal',
+        'retryable', u.content is not null,
+        'request', case when u.content is null then null
+          else jsonb_build_object('trigger', 'message', 'message', u.content) end
+      ),
+      ${ts(now)}
+    from swept s
+    left join lateral (
+      select m.content from messages m
+      where m.project_id = s.project_id and m.run_id = s.id and m.role = 'user'
+      limit 1
+    ) u on s."trigger" = 'message'
+    returning id`;
+}
+
+const jsonbOrNull = (value: unknown) => (value === null ? sql`null` : sql`${JSON.stringify(value)}::jsonb`);
 
 // ---------------------------------------------------------------------------
 // Drizzle implementation
@@ -350,31 +472,53 @@ export function createRepo(db: Db): Repo {
 
     getActiveRun,
 
+    async getQuotaUsage(input) {
+      const result = await db.execute<QuotaUsageRow>(quotaUsageSql(input));
+      return toQuotaUsage(result.rows[0]);
+    },
+
     async startRun(input) {
       if (await getActiveRun(input.projectId, input.now)) return { ok: false, reason: "busy" };
 
-      const cutoff = new Date(input.now.getTime() - ZOMBIE_RUN_AFTER_MS);
-      const clearZombies = db
-        .update(runs)
-        .set({ status: "failed", error: "no result within 6 minutes", finishedAt: input.now })
-        .where(
-          and(eq(runs.projectId, input.projectId), eq(runs.status, "running"), lt(runs.startedAt, cutoff)),
-        );
-      const insertRun = db.insert(runs).values({
-        id: input.runId,
-        projectId: input.projectId,
+      const { quota, userMessage } = input;
+      const usage = quotaUsageSql({
         ownerId: input.ownerId,
         ipHash: input.ipHash,
-        trigger: input.trigger,
-        status: "running",
-        startedAt: input.now,
+        since: quota?.since ?? input.now,
+        now: input.now,
       });
+      const insertRun = db.execute<{ id: string }>(sql`insert into runs
+          (id, project_id, owner_id, ip_hash, "trigger", status, started_at)
+        select ${input.runId}::uuid, ${input.projectId}::uuid, ${input.ownerId}, ${input.ipHash},
+          ${input.trigger}, 'running', ${ts(input.now)}
+        from (${usage}) as usage
+        where ${quota ? withinQuotaSql(quota.limits) : sql`true`}
+        returning id`);
+      // Stored only if the run above was.
+      const insertMessage = userMessage
+        ? db.execute(sql`insert into messages
+              (id, project_id, run_id, role, agent, kind, content, data, steps, meta, created_at)
+            select ${userMessage.id}::uuid, ${userMessage.projectId}::uuid, ${userMessage.runId}::uuid,
+              ${userMessage.role}, ${userMessage.agent}, ${userMessage.kind}, ${userMessage.content},
+              ${jsonbOrNull(userMessage.data)}, ${jsonbOrNull(userMessage.steps)}, ${jsonbOrNull(userMessage.meta)},
+              ${ts(userMessage.createdAt)}
+            where exists (select 1 from runs where id = ${input.runId}::uuid)`)
+        : null;
 
+      // One transaction. The lock makes concurrent starts take turns, and
+      // under READ COMMITTED each later statement reads a fresh snapshot, so
+      // the guarded insert sees every run started before it. Zombies are
+      // failed first, so that they no longer count as runs in flight.
+      const lock = db.execute(sql`select pg_advisory_xact_lock(${sql.raw(String(RUN_START_LOCK_KEY))})`);
+      const sweep = db.execute(sweepZombiesSql(input.now));
+      let inserted: number;
       try {
-        if (input.userMessage) {
-          await db.batch([clearZombies, insertRun, db.insert(messages).values(input.userMessage)]);
+        if (insertMessage) {
+          const [, , runResult] = await db.batch([lock, sweep, insertRun, insertMessage]);
+          inserted = runResult.rows.length;
         } else {
-          await db.batch([clearZombies, insertRun]);
+          const [, , runResult] = await db.batch([lock, sweep, insertRun]);
+          inserted = runResult.rows.length;
         }
       } catch (error) {
         // Lost a race with another request: the partial unique index on
@@ -382,7 +526,13 @@ export function createRepo(db: Db): Repo {
         if (isUniqueViolation(error)) return { ok: false, reason: "busy" };
         throw error;
       }
-      return { ok: true, userMessage: input.userMessage ? toMessageDTO(input.userMessage) : null };
+      if (inserted === 0) return { ok: false, reason: "quota" };
+      return { ok: true, userMessage: userMessage ? toMessageDTO(userMessage) : null };
+    },
+
+    async sweepZombieRuns({ now, projectId }) {
+      const result = await db.execute(sweepZombiesSql(now, projectId));
+      return result.rows.length;
     },
 
     async commitVersion(input) {

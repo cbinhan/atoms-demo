@@ -6,12 +6,15 @@ import type {
   NewMessage,
   ProjectPatch,
   PublishedApp,
+  QuotaUsageInput,
   Repo,
   RunTrigger,
   StartRunInput,
   StartRunResult,
   VersionWithFiles,
 } from "@/lib/db/repo";
+import { ZOMBIE_RUN_TEXT } from "@/lib/db/repo";
+import { checkQuota, type QuotaUsage } from "@/lib/ratelimit";
 import type {
   ActiveRunDTO,
   MessageDTO,
@@ -22,13 +25,16 @@ import type {
 
 /**
  * In-memory `Repo` with the same rules as the real one: one running run per
- * project, final statuses only replace `running`, a commit is all or nothing,
- * slugs are unique.
+ * project, a run only starts within its quota, zombies are failed with an
+ * error card, final statuses only replace `running`, a commit is all or
+ * nothing, slugs are unique.
  */
 
 export type FakeRun = {
   id: string;
   projectId: string;
+  ownerId: string;
+  ipHash: string;
   trigger: RunTrigger;
   status: "running" | FinalRunStatus;
   error: string | null;
@@ -207,20 +213,55 @@ export class FakeRepo implements Repo {
     return null;
   }
 
+  async getQuotaUsage(input: QuotaUsageInput): Promise<QuotaUsage> {
+    this.enter("getQuotaUsage");
+    return this.usage(input);
+  }
+
+  private usage({ ownerId, ipHash, since, now }: QuotaUsageInput): QuotaUsage {
+    const usage: QuotaUsage = { ownerRuns: 0, ipRuns: 0, tokens: 0, inFlightRuns: 0 };
+    for (const run of this.runs.values()) {
+      if (run.startedAt < since) continue;
+      if (run.ownerId === ownerId) usage.ownerRuns++;
+      if (run.ipHash === ipHash) usage.ipRuns++;
+      usage.tokens += run.tokensIn + run.tokensOut;
+      const fresh = now.getTime() - run.startedAt.getTime() < ZOMBIE_AFTER_MS;
+      if (run.status === "running" && fresh) usage.inFlightRuns++;
+    }
+    return usage;
+  }
+
+  /** Inserts a run directly, e.g. one of an earlier day or one that died. */
+  seedRun(run: Partial<FakeRun> & Pick<FakeRun, "id" | "projectId" | "startedAt">): FakeRun {
+    const full: FakeRun = {
+      ownerId: "owner-1",
+      ipHash: "hash",
+      trigger: "message",
+      status: "succeeded",
+      error: null,
+      tokensIn: 0,
+      tokensOut: 0,
+      versionId: null,
+      finishedAt: null,
+      ...run,
+    };
+    this.runs.set(full.id, full);
+    return full;
+  }
+
   async startRun(input: StartRunInput): Promise<StartRunResult> {
     this.enter("startRun");
-    for (const run of this.runs.values()) {
-      if (run.projectId !== input.projectId || run.status !== "running") continue;
-      if (input.now.getTime() - run.startedAt.getTime() < ZOMBIE_AFTER_MS) {
-        return { ok: false, reason: "busy" };
-      }
-      run.status = "failed";
-      run.error = "no result within 6 minutes";
-      run.finishedAt = input.now;
+    if (await this.getActiveRun(input.projectId, input.now)) return { ok: false, reason: "busy" };
+    this.sweep(input.now);
+    if (input.quota) {
+      const usage = this.usage({ ...input, since: input.quota.since });
+      if (!checkQuota(usage, input.quota.limits).ok) return { ok: false, reason: "quota" };
     }
     this.runs.set(input.runId, {
       id: input.runId,
       projectId: input.projectId,
+      ownerId: input.ownerId,
+      ipHash: input.ipHash,
       trigger: input.trigger,
       status: "running",
       error: null,
@@ -234,6 +275,46 @@ export class FakeRepo implements Repo {
     const dto = toDTO(input.userMessage);
     this.messages.push(structuredClone(dto));
     return { ok: true, userMessage: dto };
+  }
+
+  async sweepZombieRuns(input: { now: Date; projectId?: string }): Promise<number> {
+    this.enter("sweepZombieRuns");
+    return this.sweep(input.now, input.projectId);
+  }
+
+  private sweep(now: Date, projectId?: string): number {
+    let swept = 0;
+    for (const run of this.runs.values()) {
+      if (run.status !== "running" || (projectId !== undefined && run.projectId !== projectId)) continue;
+      if (now.getTime() - run.startedAt.getTime() < ZOMBIE_AFTER_MS) continue;
+      run.status = "failed";
+      run.error = "no result within 6 minutes";
+      run.finishedAt = now;
+      swept++;
+      const original =
+        run.trigger === "message"
+          ? this.messages.find((m) => m.runId === run.id && m.role === "user")?.content
+          : undefined;
+      this.messages.push({
+        id: `zombie-card-${run.id}`,
+        projectId: run.projectId,
+        runId: run.id,
+        role: "system",
+        agent: null,
+        kind: "error",
+        content: ZOMBIE_RUN_TEXT,
+        data: {
+          type: "error",
+          code: "internal",
+          retryable: original !== undefined,
+          request: original === undefined ? null : { trigger: "message", message: original },
+        },
+        steps: null,
+        meta: null,
+        createdAt: now.toISOString(),
+      });
+    }
+    return swept;
   }
 
   async commitVersion(input: CommitVersionInput): Promise<CommitVersionResult> {

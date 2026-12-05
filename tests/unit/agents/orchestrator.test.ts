@@ -71,6 +71,7 @@ async function launch(options: Options): Promise<Launched> {
     projectId: project.id,
     ownerId: "owner-1",
     ipHash: "hash",
+    quota: null,
     trigger: request.trigger,
     // As the route does: a fix request is shown as a message written from its issues.
     userMessage: {
@@ -144,6 +145,7 @@ const nextRun = (repo: FakeRepo, runId: string) =>
     projectId: "project-1",
     ownerId: "owner-1",
     ipHash: "hash",
+    quota: null,
     trigger: "message",
     userMessage: null,
     now: new Date(Date.parse("2026-06-01T08:00:30.000Z")),
@@ -912,6 +914,7 @@ describe("executeRun: stopping", () => {
       projectId: "project-1",
       ownerId: "owner-1",
       ipHash: "hash",
+      quota: null,
       trigger: "message",
       userMessage: null,
       now: new Date(Date.parse("2026-06-01T08:01:00.000Z")),

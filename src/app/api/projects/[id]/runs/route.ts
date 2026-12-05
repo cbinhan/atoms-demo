@@ -5,15 +5,19 @@ import { executeRun } from "@/lib/agents/orchestrator";
 import { runRequestSchema } from "@/lib/agents/schemas";
 import { jsonError } from "@/lib/api-error";
 import {
+  checkRunQuota,
+  findOwnedProject,
   internalError,
   isUuid,
   NO_IDENTITY_MESSAGE,
   NOT_FOUND_MESSAGE,
+  quotaError,
   readJson,
 } from "@/lib/api-server";
 import { getRepo, type NewMessage } from "@/lib/db/repo";
 import { getIpHash, getOwnerId } from "@/lib/identity";
 import { getLlm } from "@/lib/llm/provider";
+import { checkQuota, RATE_LIMITED_TEXT } from "@/lib/ratelimit";
 import { createRunSignal } from "@/lib/run-signal";
 import { createSseStream, SSE_HEADERS } from "@/lib/sse/server";
 
@@ -41,16 +45,20 @@ export async function POST(request: Request, context: RouteContext<"/api/project
     const repo = getRepo();
 
     // 2. Ownership. 404 either way, so that ids cannot be probed.
-    const project = await repo.getProjectForOwner(id, ownerId);
+    const project = await findOwnedProject(repo, id, ownerId);
     if (!project) return jsonError("not_found", NOT_FOUND_MESSAGE);
 
-    // 3. Rate limit (SPEC §10): the check goes here in Step 6.
+    // 3. Quota (SPEC §10). Checked here to answer with the right reason, and
+    // again by the database when the run is inserted (see `startRun`).
+    const startedAt = Date.now();
+    const now = new Date(startedAt);
+    const ipHash = getIpHash(request);
+    const quota = await checkRunQuota(repo, { ownerId, ipHash, now, route: "runs" });
+    if (!quota.ok) return quota.response;
 
     // Whatever can fail is done before the run exists, so that a failure
     // cannot leave a run behind that blocks the project.
     const llm = getLlm();
-    const ipHash = getIpHash(request);
-    const startedAt = Date.now();
     const runId = crypto.randomUUID();
     // A fix request has no typed message; it is shown as one written from
     // its issues, so the chat says what was asked for.
@@ -68,11 +76,11 @@ export async function POST(request: Request, context: RouteContext<"/api/project
       data: null,
       steps: null,
       meta: null,
-      createdAt: new Date(startedAt),
+      createdAt: now,
     };
 
-    // 4 + 5. One running run per project; the run and the user's message are
-    // stored together.
+    // 4 + 5. One running run per project, within the quota; the run and the
+    // user's message are stored together.
     started = await repo.startRun({
       runId,
       projectId: project.id,
@@ -80,9 +88,18 @@ export async function POST(request: Request, context: RouteContext<"/api/project
       ipHash,
       trigger: runRequest.trigger,
       userMessage,
-      now: new Date(startedAt),
+      now,
+      quota: quota.guard,
     });
-    if (!started.ok) return jsonError("busy", "上一次生成还没有结束，请稍等片刻再试。");
+    if (!started.ok) {
+      if (started.reason === "busy") return jsonError("busy", "上一次生成还没有结束，请稍等片刻再试。");
+      // A concurrent request took the last run between the check and the
+      // insert. Count again to tell which limit it was.
+      const usage = await repo.getQuotaUsage({ ownerId, ipHash, since: quota.guard.since, now });
+      const recheck = checkQuota(usage, quota.guard.limits);
+      const block = recheck.ok ? { code: "rate_limited" as const, message: RATE_LIMITED_TEXT } : recheck;
+      return quotaError(block, { route: "runs", now });
+    }
 
     run = { repo, llm, project, runId, startedAt, userMessage: started.userMessage };
   } catch (error) {

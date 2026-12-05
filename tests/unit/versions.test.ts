@@ -86,6 +86,7 @@ describe("restoreVersion", () => {
       projectId: project.id,
       ownerId: "owner-1",
       ipHash: "hash",
+      quota: null,
       trigger: "message",
       userMessage: null,
       now: NOW,

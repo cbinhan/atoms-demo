@@ -4,7 +4,7 @@ import { Suspense } from "react";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { Workspace } from "@/components/workspace/workspace";
-import { isUuid, NOT_FOUND_MESSAGE } from "@/lib/api-server";
+import { NOT_FOUND_MESSAGE } from "@/lib/api-server";
 import { getRepo } from "@/lib/db/repo";
 import { getOwnerId } from "@/lib/identity";
 import type { WorkspaceDTO } from "@/lib/sse/events";
@@ -48,7 +48,6 @@ async function WorkspaceLoader({ params }: { params: Promise<{ id: string }> }) 
   // The workspace is per user and must be current: render it for the actual
   // request, never ahead of time for a prefetch.
   await connection();
-  if (!ownerId || !isUuid(id)) return <Notice title="无法打开这个项目" detail={NOT_FOUND_MESSAGE} />;
 
   let workspace: WorkspaceDTO | null;
   try {

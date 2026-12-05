@@ -1,5 +1,5 @@
 import { jsonError } from "@/lib/api-error";
-import { internalError, isUuid, NOT_FOUND_MESSAGE } from "@/lib/api-server";
+import { findOwnedProject, internalError, NOT_FOUND_MESSAGE } from "@/lib/api-server";
 import { getRepo, type Repo } from "@/lib/db/repo";
 import { getOwnerId } from "@/lib/identity";
 import { publishProject, unpublishProject } from "@/lib/publish";
@@ -19,11 +19,10 @@ async function withOwnedProject(
 ): Promise<Response> {
   const { id } = await context.params;
   const ownerId = await getOwnerId();
-  if (!ownerId || !isUuid(id)) return jsonError("not_found", NOT_FOUND_MESSAGE);
 
   try {
     const repo = getRepo();
-    const project = await repo.getProjectForOwner(id, ownerId);
+    const project = await findOwnedProject(repo, id, ownerId);
     if (!project) return jsonError("not_found", NOT_FOUND_MESSAGE);
     return await action(repo, project);
   } catch (error) {

@@ -99,6 +99,7 @@ describe("POST /api/projects/[id]/versions/[vid]/restore", () => {
       projectId: PROJECT_ID,
       ownerId: "owner-1",
       ipHash: "hash",
+      quota: null,
       trigger: "message",
       userMessage: null,
       now: new Date(),
