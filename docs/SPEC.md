@@ -16,7 +16,7 @@
 | 具备真实交互（而非纯静态展示） | 对话驱动生成与修改、停止、版本恢复、一键修复、发布；生成的应用本身也能操作 | 3、4、5 |
 | 具备数据持久化 | 平台数据（项目、对话、版本）存 Neon Postgres；生成应用自己用 localStorage 存的数据，由平台按项目自动保存 | 1、2、3 |
 | 基本使用流程（初始化 / 核心主流程） | 首页一句话创建项目 → 生成 v1 → 对话迭代出 v2、v3 → 查看或恢复历史版本 | 3、4 |
-| 至少一个延展或衍生能力 | 一键发布为公开链接 `/p/<slug>`，任何人免注册使用，可更新、可下线；运行错误一键修复 | 4、5 |
+| 至少一个延展或衍生能力 | 一键发布为公开链接 `/p/<slug>`，任何人免注册使用，可更新、可下线；导出代码 ZIP（原始文件 + 用到的第三方库，解压后双击 index.html 即可离线使用）；运行错误一键修复 | 4、5 |
 | 可测试的在线链接，无需注册 | Vercel 默认域名（`*.vercel.app`，国内访问需要代理，见 §0.3）；匿名 cookie 识别身份 | 1、6 |
 | 实际可用的功能，而不是 PoC | 限流与预算保护、出错可恢复、用真实模型生成并发布的示例应用 | 6、7 |
 
@@ -69,7 +69,7 @@
 | 路由 | 内容 |
 |---|---|
 | `/` | 输入框和发送按钮；4–6 个示例需求；我的项目（标题、更新时间、是否已发布）；一句说明：无需注册，项目保存在当前浏览器 |
-| `/project/[id]` | 左侧聊天：消息流 + 输入框（发送/停止）。右侧 Tab：预览 / 代码 / 版本。顶栏：标题、当前版本号、发布按钮（弹层内有发布或更新、复制链接、打开、下线）。非所有者访问时显示“这个项目仅创建者可见” |
+| `/project/[id]` | 左侧聊天：消息流 + 输入框（发送/停止）。右侧 Tab：预览 / 代码 / 版本（每个版本可以查看、恢复、导出）。顶栏：标题、当前版本号、“导出代码”（导出当前版本，没有版本时不可用）、发布按钮（弹层内有发布或更新、复制链接、打开、下线）。非所有者访问时显示“这个项目仅创建者可见” |
 | `/p/[slug]` | 全屏运行已发布版本；右下角一个小标签“由 Atoms Demo 生成”，链接回首页；不存在或已下线时显示 404 |
 
 聊天中的消息类型：
@@ -104,6 +104,7 @@
 | 校验 | zod |
 | 数据库 | Neon Postgres + Drizzle ORM（neon-http 驱动） |
 | JS 语法检查 | acorn |
+| 导出 ZIP | JSZip（只在点“导出”时动态 import，不进首屏包） |
 | 测试 | Vitest |
 | 部署 | Vercel（暂用默认域名，自定义域名暂不做，见 §0.3）。Hobby 计划下函数最长运行 300 秒 |
 
@@ -112,14 +113,18 @@
 ```
 src/
   app/          page.tsx  project/[id]/page.tsx  p/[slug]/page.tsx  dev/runtime-lab/page.tsx  api/…
-  components/   ui/（shadcn） home/ chat/ workspace/ preview/（preview-frame.tsx） common/
+  components/   ui/（shadcn） home/ chat/ workspace/ preview/（preview-frame.tsx） published/（公开页） common/
   hooks/        use-run.ts  use-preview-bridge.ts  use-versions.ts（查看与恢复版本）
+                use-publish.ts（发布与下线的请求）  use-export.ts（导出 ZIP）
   stores/       workspace-store.ts
   lib/
-    env.ts  identity.ts  ratelimit.ts  slug.ts  text.ts
+    env.ts  identity.ts  ratelimit.ts  slug.ts（slug 生成与校验，前后端共用）  text.ts
     api-error.ts（统一错误格式）  api-server.ts（路由共用的小工具）  workspace.ts（加载工作区数据）
     run-signal.ts（run 的中止信号：客户端断开或软超时）
     versions.ts（恢复版本：不是 run，依赖注入 repo）
+    publish.ts（发布、下线、读取已发布版本：依赖注入 repo）
+    publish-state.ts（当前版本是否比已发布版本新，前后端共用）
+    export/     vendor-paths.ts（改写 vendor 引用）  bundle.ts（zip 内容清单与 README）  zip.ts（JSZip 打包与下载）
     db/         schema.ts  client.ts  repo.ts
     llm/        types.ts（真实与 mock 共用的接口）  provider.ts  models.ts  structured.ts  mock.ts  mock-app.ts
     agents/     orchestrator.ts  mike.ts  alex.ts  turn.ts  schemas.ts  plan.ts  prompts/
@@ -347,8 +352,8 @@ POST   /api/projects/:id/runs                   发起 run，返回 SSE 流（§
 GET    /api/projects/:id/versions               版本列表（不含文件内容）
 GET    /api/projects/:id/versions/:vid          某个版本的文件
 POST   /api/projects/:id/versions/:vid/restore  恢复为新版本，返回新版本、文件、项目和版本卡片消息；有 running 的 run 时 409 busy
-POST   /api/projects/:id/publish                发布或更新发布
-DELETE /api/projects/:id/publish                下线
+POST   /api/projects/:id/publish                发布或更新发布，返回 {project}；没有版本时 400 validation_error
+DELETE /api/projects/:id/publish                下线，返回 {project}；已下线时照常返回（幂等）
 GET    /api/health
 ```
 
@@ -617,11 +622,37 @@ type Issue = {
   - 有 running 的 run 时返回 409 `busy`（否则 run 提交时会覆盖恢复结果）；版本号唯一约束冲突（例如连点两次）也返回 409。
   - 客户端在生成进行中、或恢复请求还没返回时，不允许恢复和发送。
 - **发布**：
-  - 第一次发布时生成 slug：`<标题的 ascii 化结果，没有则用 app>-<6 位 nanoid>`，全部小写。生成逻辑放在 `lib/slug.ts`，是纯函数，要写单测。
-  - 设置 `published_version_id = current_version_id`。
-  - 当前版本和已发布版本不一样时，按钮显示“更新发布”。
-  - 下线时清空 `published_version_id`，slug 保留。
-- **`/p/[slug]` 页面**：服务端读取已发布版本，全屏渲染 PreviewFrame，应用数据的 scope 为 `pub:<slug>`。带 OG 元数据（标题、简介）。
+  - 第一次发布时生成 slug：`<标题的 ascii 化结果，没有则用 app>-<6 位随机后缀>`，全部小写。
+    - ascii 化：NFKD 分解后去掉附加符号，转小写，连续的非 `[a-z0-9]` 字符变成一个 `-`，去掉首尾的 `-`，最多 30 个字符。纯中文标题得到 `app`。
+    - 随机后缀取自 `0-9a-z`，用 `crypto.getRandomValues` 加拒绝采样生成（不引入 nanoid）。
+    - 合法的 slug 匹配 `^[a-z0-9]+(-[a-z0-9]+)*$`，长度不超过 64；`/p/[slug]` 收到不合法的 slug 时不查库，直接 404。
+    - 生成逻辑放在 `lib/slug.ts`，是纯函数（随机源可注入），要写单测。
+  - 发布和更新发布是同一条原子 UPDATE：`slug = coalesce(slug, 新 slug)`、`published_version_id = current_version_id`、`published_at = now`，条件是 `current_version_id` 不为空（没有版本时接口返回 400）。
+    - 已有 slug 的项目保留原 slug，所以更新发布和下线后重新发布都沿用同一个链接。
+    - slug 撞上唯一约束时换一个重试，最多 5 次。逻辑在 `lib/publish.ts`，依赖注入 repo。
+    - 有 running 的 run 时不拦截：发布的总是此刻的当前版本。
+  - `published_at` 是最近一次发布或更新发布的时间。
+  - 当前版本比已发布版本新时（id 不同且版本号更大；恢复产生的新版本也算），弹层提示并启用“更新发布”。判断逻辑在 `lib/publish-state.ts`，是纯函数。
+  - 下线时清空 `published_version_id` 和 `published_at`，slug 保留；对已下线的项目再次下线照常返回。
+- **`/p/[slug]` 页面**：服务端读取已发布版本，全屏渲染 PreviewFrame，应用数据的 scope 为 `pub:<slug>`。右下角有小标签“由 Atoms Demo 生成”，链接回首页。
+  - 每次请求都读最新数据（`connection()`），更新发布和下线立即生效。`generateMetadata` 与页面通过 React `cache()` 共用一次查询。
+  - OG 元数据：标题取项目标题，简介取已发布版本的摘要。
+  - 不存在或已下线时用 `notFound()` 显示友好的 404 页面（带 noindex）。**HTTP 状态码是 200**：开启 cacheComponents 后，页面骨架先以 200 发出，请求时才做的检查无法再改状态码。要返回真正的 404 只能在 proxy 里查库，代价是每次访问多一次查询，不值得（2026-12-04 决定）。
+  - 公开页不收集运行错误，也没有问题条；应用数据保存失败时弹出提示。
+  - 传给浏览器的只有 slug、版本 id 和文件，不暴露项目 id。
+- **导出代码**：
+  - 入口：顶栏“导出代码”导出当前版本；版本 Tab 的每一行有“导出”（聊天里的版本卡片不加）。没有版本时不可用。
+  - 在浏览器里用 JSZip 打包，不新增 API。当前版本的文件已在客户端；其他版本用 `GET /versions/:vid` 读取，与“查看”共用客户端缓存。同一时间只进行一个导出，失败时提示并可以重试。
+  - 导出的是版本的**原始文件**，不是拼装后的 HTML：不含 bridge、storage shim 和 `__ATOMS__`，应用直接使用浏览器原生的 localStorage。
+  - **离线可用**：
+    - 用到的白名单库（`public/vendor/` 下的文件，同源 fetch 获取）打进 zip 的 `vendor/` 目录。
+    - HTML 文件中 `src` / `href` 属性指向白名单库的引用（`/vendor/x.js`、`vendor/x.js`、`./vendor/x.js`；`?v=1` 之类的后缀去掉）改写为相对这个 HTML 文件的路径：根目录下是 `vendor/x.js`，子目录下是 `../vendor/x.js`。
+    - 只改写标签属性，不改脚本、样式、注释和正文里的文字；非 HTML 文件原样导出。
+    - 应用里如果有和白名单库同路径的文件（例如 `vendor/tailwind.js`），用平台的库覆盖。单文件上限 60KB，这样的文件不可能是真正的库。
+    - 改写在 `lib/export/vendor-paths.ts`，是纯函数，要写单测。
+  - **README.md**（附在 zip 里）：项目名；版本号和摘要；需求清单（来自项目的 plan，plan 不按版本保存，所以导出旧版本时注明“这是项目当前的需求清单”）；打开方式：解压后双击 index.html，不需要联网或安装；数据保存在当前浏览器的 localStorage 里，和平台预览、公开链接里的数据互不相通。应用自己已有 `README.md` 时，说明文件改名为 `README.atoms.md`。
+  - **文件名**：`<slug 或 ascii 化标题>-v<版本号>.zip`，ascii 化规则与 slug 相同（没有 slug 的纯中文标题得到 `app-v3.zip`）。zip 里有一个与文件名同名的顶层目录，所有文件都在它下面。
+  - zip 内容清单（路径与内容）由 `lib/export/bundle.ts` 的纯函数生成，`lib/export/zip.ts` 负责打包和下载；单测覆盖路径改写和 zip 内容清单。
 
 ---
 
@@ -650,6 +681,8 @@ type Issue = {
 
 - 解析器（含分块模糊测试）、applyChanges、assemble（含 lineMap）、bridge 消息 schema、staticCheck
 - mergePlan、上下文构建、slug、限流计算
+- 发布：权限（非所有者 404、没有版本 400）、slug 冲突重试、“当前版本是否比已发布版本新”
+- 导出：vendor 路径改写、zip 内容清单（含 README）
 - SSE 客户端解析
 - orchestrator：用 fake 的 llm 和 repo 测以下场景：create、edit、question、自检后修复、fix 触发；恢复（`lib/versions.ts`）会创建新版本
 
