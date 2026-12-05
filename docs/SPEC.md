@@ -270,6 +270,7 @@ type ProjectPlan = {          // 每个版本存一份快照（versions.plan）�
   - 同步文件：第三个参数是合并后项目里实际存在的文件路径。计划里有但不存在的文件删掉（包括 Mike 规划了、Alex 没写的），新出现的文件以空 purpose 加入。
 - 需求 id 在一份计划内唯一。恢复后从恢复的那份计划继续编号，可能和被撤销的需求同号；id 只出现在上下文和导出的 README 里，不影响。
 - 交给模型的 schema（`mikeOutputSchema`）所有字段必填，可选字段用 null 表示，这样能用于严格的结构化输出；拿到后由 `normalizeDecision` 归一化成上面的 `MikeDecision`（标题截到 12 字、icon 取第一个字符、需求去重后最多 8 条、路径规范化并丢弃不合法的）。
+- 计划里的需求会长期留在 Mike 和 Alex 的上下文里，Alex 被要求保留它们，所以 Mike 不把一次性指令记成需求（§5.5）。
 - 结构化输出优先用 AI SDK 的对象生成 API。模型不支持时，退化为“只输出 JSON → zod 校验 → 失败后带着错误信息重试一次”。这部分封装在 `llm/structured.ts`。
 
 ### §5.3 编排流程（`agents/orchestrator.ts`）
@@ -348,6 +349,7 @@ Alex 的“文件全文”：总量在约 40k tokens 以内时放全部文件；
 - 要改功能、样式、文案或修 bug → intent=edit：requirements 只写新增或变化的需求；targetFiles 对照文件清单列出可能要改的文件；brief 提醒必须保留的既有需求。
 - 只是提问、不需要改代码 → intent=question：在 reply 里用 2–6 句话直接回答，brief 留空。
 reply 使用用户的语言，用一两句话说明你的安排；intent=question 时 reply 就是答案。
+requirements 只记应用要长期具备的功能和外观；一次性的指令（为了测试故意制造错误、临时调试、撤销某处改动）只写进 brief，不记成需求。
 ```
 
 **Alex**

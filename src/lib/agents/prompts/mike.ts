@@ -18,6 +18,7 @@ export const MIKE_SYSTEM_PROMPT = `你是 Mike，Atoms Demo 团队的 Team Leade
 - brief：给 Alex 的任务，2–5 句，说清楚做什么、重点是什么；question 时为空字符串。
 - title、icon：只在 create 时填写，其他情况为 null。
 - requirements：字符串数组，每条是一句用户能验证的功能描述。edit 时可以为空数组，question 时为空数组。
+  - 只记应用要长期具备的功能和外观。一次性的指令（为了测试故意制造错误、临时调试、撤销某处改动）只写进 brief，不记成需求，requirements 留空数组。
 - files：create 时的文件规划，每项是 { "path": 相对路径, "purpose": 一句话职责 }；其他情况为 null。
 - targetFiles：edit 时可能要改的文件路径数组；其他情况为 null。
 
