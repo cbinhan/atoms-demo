@@ -211,8 +211,22 @@ docs/
 ## §4 匿名身份与权限
 
 - middleware 给首次访问者设置 cookie `atoms_aid`：UUID v4，httpOnly，`sameSite=lax`，生产环境加 `secure`，有效期 1 年。
-- `getOwnerId()` 读取这个 cookie。`getIpHash()` 取 `x-forwarded-for` 的第一段，存 `sha256(salt + ip)`，不存原始 IP。
-  - Vercel 会覆盖客户端传来的 `X-Forwarded-For`，所以第一段就是真实的客户端 IP，伪造这个请求头绕不过按 IP 的限流。本地开发时所有请求来自同一个地址，落在同一个 IP 桶里。
+- `getOwnerId()` 读取这个 cookie。
+- `getIpHash()` 取 `x-forwarded-for` 的**最后一段**，也就是离应用最近的那层代理写入的地址：
+  - 先去掉端口、方括号、zone id 和 IPv4 映射前缀（`::ffff:`）。
+  - IPv6 按 /64 网段计数。
+  - 存的是 `sha256(salt + 地址或网段)`，不存原始 IP。
+  - 最后一段不是合法地址时记为 `unknown`，所有这样的请求共用一个桶。
+- 为什么取最后一段：
+  - Vercel 会用它看到的地址覆盖客户端传来的 `X-Forwarded-For`，头里只有这一个值。
+  - 追加式的反向代理（nginx `proxy_add_x_forwarded_for`）会把它看到的地址放在客户端自填的内容后面。
+  - 取第一段就等于信任客户端。
+- 为什么 IPv6 按 /64：一个 IPv6 用户通常至少持有一个 /64，可以随意换地址。代价是同一个办公网络里的人会共用一个名额，IPv4 的 NAT 本来也是这样，所以 IP 上限要明显比匿名 ID 上限宽松。
+- 部署要求：应用前面必须有一层会写 `X-Forwarded-For` 的代理（Vercel 自带）。
+  - 直接对外暴露 `next start` 时，客户端发什么头，Next 就保留什么（它只在没有这个头时补上连接地址），可以伪造。
+  - 代理不写这个头时，所有人都落在代理 IP 这一个桶里。
+  - 如果在 Vercel 前面再套一层 CDN，Vercel 看到的是 CDN 的出口地址。
+  - 本地开发没有代理，用的是浏览器到 dev server 的连接地址。
 - 写操作（发起 run、恢复、发布、下线）要求 `project.owner_id === aid`，否则返回 404，不暴露项目是否存在。所有路由和 `loadWorkspace` 都通过 `findOwnedProject`（`lib/api-server.ts`）检查：没有 cookie 或 id 不是 UUID 时直接返回 null，不查库。
 - 非所有者只能通过 `/p/<slug>` 访问已发布的版本。
 
@@ -682,11 +696,17 @@ type Issue = {
 ## §10 稳定性、成本与安全
 
 - **限流**：按自然日（UTC，即北京时间 8:00 重置）统计每个匿名 ID 和每个 IP 的 run 数，以及全站 token 总量，阈值见 §2.3。
-  - 口径：run 数是当天 `started_at` 之后的 runs 行数，失败和取消的也计入。token 是当天所有 run 的 `tokens_in + tokens_out`，再给每个仍在运行（6 分钟内）的 run 预留 30,000（`IN_FLIGHT_TOKEN_RESERVE`）：run 结束时才记账，不预留的话，同时发起的一批 run 看到的都是它们开始前的余额。
+  - 口径：run 数是当天开始的 run 数，减去退还的次数（见下一条）。token 是当天所有 run 的 `tokens_in + tokens_out`，再给每个仍在运行（6 分钟内）的 run 预留 30,000（`IN_FLIGHT_TOKEN_RESERVE`）：run 结束时才记账，不预留的话，同时发起的一批 run 看到的都是它们开始前的余额。
+  - **退还**：失败且没有产出版本的 run 不计入次数。
+    - 包括：Mike 出错、Mike 出了计划后 Alex 失败、Alex 写到一半失败、超时，以及崩溃后被清理的僵尸。超过 6 分钟仍是 running 的 run 马上就会被清理成这样，所以也不计，不必等清理真正发生。
+    - 每个匿名 ID、每个 IP 每天最多退还 3 次（`REFUNDS_PER_DAY`）。不设上限的话，模型服务宕机期间，一个人可以无限次地发起请求。
+    - 用户主动停止的 run、产出了版本或回答的 run 照常计数。
+    - 退还的只是次数，tokens 照常计入全站预算。
+    - 判断只用 runs 表已有的列：`commitVersion` 在同一个 batch 里插入版本，同时把 run 置为 succeeded 并写入 `version_id`，所以“失败且没有产出版本”就是 `status = 'failed' and version_id is null`。
   - 计算在 `lib/ratelimit.ts`（纯函数，前后端共用）。`checkQuota` 先看个人维度：匿名 ID 或 IP 任一用完都返回 `rate_limited`，用同一句文案，不透露是哪一个；再看全站预算，返回 `budget_exceeded`。
   - 严格执行：路由先预检，超限直接返回 429。`repo.startRun` 在一个 batch（Neon HTTP 上是一个事务）里依次执行 `pg_advisory_xact_lock`（所有 run 的创建串行化，锁只在这个 batch 内持有）、清理全站僵尸、`INSERT … SELECT … WHERE <和 checkQuota 相同的条件>`；用户消息只在 run 插入成功时写入。用量子查询和 `getQuotaUsage` 由同一个函数生成，口径一致。并发请求不会超出阈值。
   - 429 的响应体是统一错误格式，文案是“今日体验次数已用完，明天再来吧（每天北京时间 8:00 重置）。”或“今天的全站体验额度已经用完，明天再来吧（每天北京时间 8:00 重置）。”，带 `Retry-After`（距下一个 UTC 零点的秒数），并输出一行 `{"event":"quota","code","route"}` 日志（不含 IP 和匿名 ID）。
-  - 前端通过 `GET /api/quota` 在首页和聊天输入框下方显示“今日剩余 N 次”，每次 run 请求结束（无论成功还是被拒）后刷新；用完时显示原因并禁用发送。服务端始终是最终依据。
+  - 前端通过 `GET /api/quota` 在首页和聊天输入框下方显示“今日剩余 N 次”，服务端接受或拒绝 run 请求时刷新一次，run 结束时（包括等待服务端收尾之后）再刷新一次，因为失败的 run 会被退还；用完时显示原因并禁用发送。服务端始终是最终依据。
   - 没有上报用量的调用（停止、超时、出错时中断的调用）按字符估算 tokens：输入加上已收到的输出，每 3 个字符算 1 个 token，向上取整。只有收到第一段输出之后才计入，在第一个 token 之前就失败的调用（例如 401）不计。估算值只记入 runs，消息上显示的仍是模型上报的用量。
 - **单次上限**：
   - Alex：`maxOutputTokens = 20000`

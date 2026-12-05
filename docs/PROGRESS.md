@@ -371,7 +371,7 @@
   | postMessage 三重校验 | ✅ | `acceptBridgeEvent`：`event.source === iframe.contentWindow`、`event.origin === "null"`、`data.__atoms === 1`，再用 zod 校验。每个条件都有单测。 |
   | Markdown 不渲染原始 HTML | ✅ | 只有 `components/common/markdown.tsx` 使用 react-markdown，没有 rehype-raw，HTML 会被转义；全仓库没有 `dangerouslySetInnerHTML`。 |
   | key 不进日志和 SSE | ✅ | key 只在 `env.ts` 和 `llm/provider.ts`（都是 server-only）中读取。日志里的错误文本都经过 `redactSecrets`；SSE 里的错误文案都来自固定表。构建后检查客户端 bundle，见验证结果。 |
-  | IP 只存哈希 | ✅ | `runs.ip_hash = sha256(salt + ip)`；日志（包括 quota 行）不含 IP 和匿名 ID。Vercel 会覆盖客户端传来的 `X-Forwarded-For`，伪造这个头绕不过按 IP 的限流（已写进 §4）。 |
+  | IP 只存哈希 | ✅ | `runs.ip_hash = sha256(salt + ip)`，日志（包括 quota 行）里没有 IP 和匿名 ID。IP 取 `X-Forwarded-For` 的最后一段，IPv6 按 /64 计（见下面的“Step 6 补充”和 §4）。 |
   | `/dev/*` 生产环境 404 | ✅ | `src/app/dev/layout.tsx` 在生产构建中调用 `notFound()`，见验证结果。 |
 
 - 与 SPEC 的差异及原因（SPEC 已同步：§1.2、§2.2、§3、§4、§6.1、§6.3、§10、§11）：
@@ -386,9 +386,11 @@
   - 所有 run 的创建在 advisory lock 上串行化，锁只在一个 batch 内持有（毫秒级）。demo 的并发量下不是瓶颈。
   - 本地开发时所有请求来自同一个地址，共用一个 IP 桶；线上按真实 IP 统计。
   - tokens 估算按每 3 个字符算 1 个 token，对代码大致准确，对中文偏少。
-  - 失败和取消的 run 也计入次数，包括因为模型服务出错而失败的 run。
+  - 崩溃的 run 的 tokens 不会记入全站预算：进程在记账之前就没了，清理僵尸时也不知道它用了多少。只在它被清理之前，在途预留（3 万）会把它算进去。
   - 创建空项目不单独限流：只要还有次数，就可以创建任意多个没有 run 的项目。
   - 服务器崩溃后，最多 6 分钟内项目仍显示为“生成中”，之后才出现中断卡片。
+    - **单实例自建部署时的可选项**（暂不实现，也不加开关）：在 `instrumentation.ts` 的 `register()` 里，把启动之前遗留的 running 直接标为中断，复用清理僵尸的语句，不用改表。`register()` 在每个服务器实例启动时调用一次，并且在开始处理请求之前完成。
+    - 前提是同一时间只有一个进程在写这个库。Vercel 会同时运行多个实例、随时冷启动，新实例会把别的实例上正在跑的 run 标为失败，所以线上不能这样做。滚动发布、多个容器、本地开发连到线上库，也都不满足这个前提。
 - 验证结果：
   - `pnpm typecheck && pnpm lint && pnpm test` 全部通过（42 个测试文件，670 个用例）。
   - 新增测试：
@@ -415,6 +417,39 @@
       - `/dev/runtime-lab` 和不存在的路由都返回 404，显示新的“页面不存在”页面。
       - 页面渲染出错时显示 `error.tsx` 的“页面出错了”，不显示错误详情；点“重试”会重新渲染，没有客户端异常。用来触发错误的页面只在那个 worktree 里临时添加，没有提交。
       - 客户端 bundle（`.next/static`）里没有 `OPENROUTER` 和 `sk-or-`。
+
+### Step 6 补充 — IP 取值、失败退还次数（2026-12-04）
+
+- 按你的决定修改：
+  - **IP 取值**（`src/lib/identity.ts`，§4）：
+    - 改为取 `X-Forwarded-For` 的**最后一段**。在 Vercel 上结果不变；在追加式反代后面，客户端没法再伪造。
+    - 去掉端口、方括号、zone id 和 `::ffff:` 前缀；不是合法地址时记为 `unknown`。
+    - IPv6 按 /64 网段计数，防止一个人在自己的地址段里换地址重新计数。
+    - 已有的 IPv4 哈希不变；IPv6 用户的哈希变了，今天已有的计数等于重新开始。
+  - **失败退还次数**（`ratelimit.ts`、`repo.ts`，§10）：
+    - 规则：失败且没有产出版本的 run 不计入次数；超过 6 分钟仍是 running 的 run 也按这条处理。
+    - 每个匿名 ID 和每个 IP 每天最多退还 3 次。
+    - 用户停止的 run 照常计数；tokens 照常计入全站预算。
+    - 不用改表：版本和 run 的 `succeeded`、`version_id` 在同一个 batch 里写入，所以用 `status = 'failed' and version_id is null` 判断。
+    - 用量查询和创建 run 时的 SQL 兜底共用同一个子查询，所以规则只写了一份。
+    - 前端在 run 结束时（以及等待服务端收尾之后）再刷新一次剩余次数。
+  - 启动时清理遗留的 running：不做，记入上面的已知问题。
+- 补充核实：run 跑满 `maxDuration` 会不会走僵尸那条路？正常情况下不会：
+  - runs 路由在 280 秒时由 `createRunSignal` 主动中止，按超时失败收尾，tokens 包括进行中调用的估算值。会写一张可重试的“生成时间太长，已超时…”卡片；如果第一轮已经有结果，就保留第一轮。
+  - 这时离 Vercel 在 300 秒时强制结束还有约 20 秒，收尾只需要一次数据库写入。
+  - 只有进程异常终止（崩溃、内存不足、平台故障），或者收尾本身超过这 20 秒，才会变成僵尸。
+  - 已有测试：`run-signal.test.ts` 测 280 秒的定时；`orchestrator.test.ts` 测超时按失败处理、修复轮超时保留第一轮。
+- 验证结果：
+  - `pnpm typecheck && pnpm lint && pnpm test` 全部通过（42 个测试文件，689 个用例）。
+  - 新增测试：
+    - IP：取最后一段、各种写法的规范化、非法地址进 `unknown`、IPv6 的 /64（含 `::` 的各种位置、IPv4 尾部）、`getIpHash` 不受客户端填在前面的内容影响。
+    - 退还规则：哪些 run 退还、每天最多 3 次。
+    - runs 路由：失败退还、停止照常计数、上限 3 次、IP 维度同样退还、还没被清理的崩溃 run 已经退还、退还后 tokens 仍计入预算。
+    - 前端：run 结束后、等待收尾后各刷新一次剩余次数。这两个测试在撤掉修改时会失败。
+  - 真实 dev 库（阈值 2，模型地址指向本机一个关闭的端口，所以每次生成都在第一个 token 之前失败，不对外发请求），7 项全部通过：
+    - 新身份剩 2 次；连续失败 3 次后仍剩 2 次；第 4 次后剩 1 次，第 5 次后剩 0 次；再发起返回 429。
+    - 日志里 5 次 run 的 tokens 都是 0，没有 key。
+    - 之前僵尸验证用的身份（一次崩溃加一次重试），剩余次数从 0 变成 1：崩溃的那次被退还了。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）
