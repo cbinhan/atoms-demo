@@ -56,6 +56,9 @@ export type LocalNotice = {
 
 export type WorkspaceTab = "preview" | "code" | "versions";
 
+/** On a narrow screen only one pane shows at a time (SPEC §1.2). */
+export type MobilePane = "chat" | "preview";
+
 export type WorkspaceState = {
   project: ProjectDTO;
   messages: ChatMessage[];
@@ -85,6 +88,10 @@ export type WorkspaceState = {
   selectedPath: string | null;
   /** The code tab follows the file being written until the user picks one. */
   followWriting: boolean;
+  /** The pane shown on a narrow screen; ignored on a wide one. */
+  mobilePane: MobilePane;
+  /** A new current version arrived while the narrow screen showed the chat. */
+  previewUnseen: boolean;
 };
 
 export const LOCAL_USER_MESSAGE_ID = "local:user";
@@ -129,6 +136,8 @@ export function initialState(workspace: WorkspaceDTO): WorkspaceState {
     tab: "preview",
     selectedPath: firstPath(files),
     followWriting: true,
+    mobilePane: "chat",
+    previewUnseen: false,
   };
 }
 
@@ -178,6 +187,9 @@ export function beginRun(state: WorkspaceState, request: RunRequest, now: Date):
     stopping: false,
     notice: null,
     followWriting: true,
+    // The run's progress shows in the chat, also when it was started from
+    // the preview (the fix button).
+    mobilePane: "chat",
   };
 }
 
@@ -322,6 +334,7 @@ export function reduceRunEvent(state: WorkspaceState, event: RunEvent): Workspac
         draft: null,
         project: { ...state.project, currentVersionId: event.version.id },
         selectedPath: keepSelection(state.selectedPath, event.files),
+        previewUnseen: state.mobilePane !== "preview",
       };
 
     case "project.updated":
@@ -425,7 +438,13 @@ export function versionRestored(state: WorkspaceState, result: RestoreResultDTO)
     viewLoadingId: null,
     restoringId: null,
     selectedPath: keepSelection(state.selectedPath, result.files),
+    previewUnseen: state.mobilePane !== "preview",
   };
+}
+
+/** Switches the pane of a narrow screen; showing the preview marks it seen. */
+export function setMobilePane(state: WorkspaceState, pane: MobilePane): WorkspaceState {
+  return { ...state, mobilePane: pane, previewUnseen: pane === "preview" ? false : state.previewUnseen };
 }
 
 // ---------------------------------------------------------------------------
@@ -521,6 +540,7 @@ export type WorkspaceActions = {
   versionRestored: (result: RestoreResultDTO) => void;
   publishChanged: (project: PublishFields) => void;
   setExporting: (versionId: string | null) => void;
+  setMobilePane: (pane: MobilePane) => void;
 };
 
 export type WorkspaceStore = StoreApi<WorkspaceState & WorkspaceActions>;
@@ -545,6 +565,7 @@ export function createWorkspaceStore(workspace: WorkspaceDTO): WorkspaceStore {
     versionRestored: (result) => set((state) => versionRestored(state, result)),
     publishChanged: (project) => set((state) => publishChanged(state, project)),
     setExporting: (versionId) => set({ exportingId: versionId }),
+    setMobilePane: (pane) => set((state) => setMobilePane(state, pane)),
   }));
 }
 

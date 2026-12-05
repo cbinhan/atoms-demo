@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { ChatPanel } from "@/components/chat/chat-panel";
+import { MobilePaneSwitch } from "@/components/workspace/mobile-pane-switch";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodePanel } from "@/components/workspace/code-panel";
@@ -10,6 +11,8 @@ import { PreviewPanel } from "@/components/workspace/preview-panel";
 import { TopBar } from "@/components/workspace/top-bar";
 import { VersionsPanel } from "@/components/workspace/versions-panel";
 import { ViewingBanner } from "@/components/workspace/viewing-banner";
+import { useIsNarrow } from "@/hooks/use-media-query";
+import { refreshQuota } from "@/hooks/use-quota";
 import { RunController, RunControllerContext, takePendingPrompt } from "@/hooks/use-run";
 import { VersionController, VersionControllerContext } from "@/hooks/use-versions";
 import type { WorkspaceDTO } from "@/lib/sse/events";
@@ -63,6 +66,40 @@ function RightPane() {
   );
 }
 
+/** Wide screens: chat and the right pane side by side, the divider movable. */
+function SideBySide() {
+  return (
+    <ResizablePanelGroup orientation="horizontal" className={PANELS}>
+      <ResizablePanel defaultSize="38%" minSize="320px">
+        <ChatPanel />
+      </ResizablePanel>
+      <ResizableHandle withHandle />
+      <ResizablePanel defaultSize="62%" minSize="360px">
+        <RightPane />
+      </ResizablePanel>
+    </ResizablePanelGroup>
+  );
+}
+
+/**
+ * Narrow screens (SPEC §1.2): one pane at a time, switched at the top. Both
+ * stay mounted, so switching neither reloads the preview nor loses a draft.
+ */
+function OneAtATime() {
+  const pane = useWorkspace((state) => state.mobilePane);
+  return (
+    <>
+      <MobilePaneSwitch />
+      <div className={pane === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="mobile-chat-pane">
+        <ChatPanel />
+      </div>
+      <div className={pane === "preview" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="mobile-preview-pane">
+        <RightPane />
+      </div>
+    </>
+  );
+}
+
 /** The project workspace: chat on the left, preview and code on the right. */
 export function Workspace({ initial }: { initial: WorkspaceDTO }) {
   const projectId = initial.project.id;
@@ -82,7 +119,10 @@ export function Workspace({ initial }: { initial: WorkspaceDTO }) {
     const prompt = takePendingPrompt(projectId);
     if (prompt) controller.start({ trigger: "message", message: prompt });
     else if (store.getState().phase === "settling") controller.settle();
+    void refreshQuota();
   }, [controller, store, projectId]);
+
+  const narrow = useIsNarrow();
 
   return (
     <WorkspaceStoreContext.Provider value={store}>
@@ -90,15 +130,7 @@ export function Workspace({ initial }: { initial: WorkspaceDTO }) {
         <VersionControllerContext.Provider value={versions}>
           <div className="flex h-dvh flex-col overflow-hidden bg-background">
             <TopBar />
-            <ResizablePanelGroup orientation="horizontal" className={PANELS}>
-              <ResizablePanel defaultSize="38%" minSize="320px">
-                <ChatPanel />
-              </ResizablePanel>
-              <ResizableHandle withHandle />
-              <ResizablePanel defaultSize="62%" minSize="360px">
-                <RightPane />
-              </ResizablePanel>
-            </ResizablePanelGroup>
+            {narrow ? <OneAtATime /> : <SideBySide />}
           </div>
         </VersionControllerContext.Provider>
       </RunControllerContext.Provider>

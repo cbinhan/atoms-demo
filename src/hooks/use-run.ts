@@ -3,9 +3,10 @@
 import { createContext, useContext } from "react";
 
 import type { RunRequest } from "@/lib/agents/schemas";
+import { refreshQuota } from "@/hooks/use-quota";
 import { readApiError } from "@/lib/api-error";
 import { readRunEvents } from "@/lib/sse/client";
-import { isTerminalEvent, type RunEvent, type WorkspaceDTO } from "@/lib/sse/events";
+import { isTerminalEvent, type RunErrorCode, type RunEvent, type WorkspaceDTO } from "@/lib/sse/events";
 import type { WorkspaceStore } from "@/stores/workspace-store";
 
 /**
@@ -52,6 +53,14 @@ export function takePendingPrompt(projectId: string): string | null {
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Refusals that sending the same request again cannot change, today. */
+const NOT_RETRYABLE: ReadonlySet<RunErrorCode> = new Set([
+  "validation_error",
+  "not_found",
+  "rate_limited",
+  "budget_exceeded",
+]);
 
 export class RunController {
   /** Changes whenever a new run or a new wait starts; older work then gives up. */
@@ -112,6 +121,8 @@ export class RunController {
         signal: controller.signal,
       });
       if (!current()) return;
+      // Accepted or refused, the count for today may have changed.
+      void refreshQuota();
 
       if (!response.ok || !response.body) {
         refused = true;
@@ -121,8 +132,7 @@ export class RunController {
         this.store.getState().requestFailed({
           code,
           message: error?.message ?? `请求失败（${response.status}），请稍后重试。`,
-          // Sending the same thing again cannot fix these two.
-          request: code === "validation_error" || code === "not_found" ? null : request,
+          request: NOT_RETRYABLE.has(code) ? null : request,
         });
         if (code === "busy") void this.waitForServer(generation);
         return;

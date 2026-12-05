@@ -23,10 +23,12 @@ export function ExportButton({ versionId, compact = false }: { versionId?: strin
       onClick={() => target && void exportVersion(target)}
       disabled={target === null || exportingId !== null}
       title={target === null ? "生成出第一个版本后才能导出" : "下载 zip，解压后双击 index.html 即可离线使用"}
+      aria-label={compact ? "导出" : "导出代码"}
       data-testid={compact ? "version-export" : "export-button"}
     >
       {exportingId !== null && exportingId === target ? <Loader2Icon className="animate-spin" /> : <DownloadIcon />}
-      {compact ? "导出" : "导出代码"}
+      {/* A phone's top bar has room for the icon only. */}
+      {compact ? "导出" : <span className="max-md:sr-only">导出代码</span>}
     </Button>
   );
 }

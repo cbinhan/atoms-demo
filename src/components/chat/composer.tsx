@@ -5,8 +5,11 @@ import { useState, type KeyboardEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { useQuota } from "@/hooks/use-quota";
 import { useRun } from "@/hooks/use-run";
 import { MAX_USER_MESSAGE_CHARS } from "@/lib/agents/schemas";
+import { quotaHint } from "@/lib/ratelimit";
+import { cn } from "@/lib/utils";
 import { useWorkspace } from "@/stores/workspace-store";
 
 /** Message input: send while idle, stop while a run is in progress. */
@@ -17,10 +20,13 @@ export function Composer() {
   const hasVersion = useWorkspace((state) => state.version !== null);
   // A restore changes the current version; a run must not start from the old one.
   const restoring = useWorkspace((state) => state.restoringId !== null);
+  const quota = useQuota();
+  // Known to be used up: keep the typed text instead of sending it to a 429.
+  const exhausted = quota !== null && quota.remaining === 0;
   const [text, setText] = useState("");
 
   const message = text.trim();
-  const canSend = phase === "idle" && !restoring && message.length > 0;
+  const canSend = phase === "idle" && !restoring && !exhausted && message.length > 0;
 
   const send = () => {
     if (!canSend) return;
@@ -67,8 +73,18 @@ export function Composer() {
           </Button>
         )}
       </div>
-      <p className="mt-1.5 text-[11px] text-muted-foreground">
-        {phase === "settling" ? "正在等待上一次生成结束，稍后就可以继续…" : "Enter 发送，Shift + Enter 换行"}
+      <p className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+        {phase === "settling" ? (
+          <span>正在等待上一次生成结束，稍后就可以继续…</span>
+        ) : (
+          // A phone has no Enter / Shift key hint worth showing.
+          <span className="max-md:hidden">Enter 发送，Shift + Enter 换行</span>
+        )}
+        {quota && (
+          <span className={cn(exhausted && "text-destructive")} data-testid="quota-hint">
+            {quotaHint(quota)}
+          </span>
+        )}
       </p>
     </form>
   );

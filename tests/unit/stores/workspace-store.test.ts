@@ -21,6 +21,7 @@ import {
   reduceRunEvent,
   reduceRunEvents,
   requestFailed,
+  setMobilePane,
   shownDraft,
   shownFiles,
   shownVersion,
@@ -504,5 +505,43 @@ describe("publishChanged", () => {
     const published = publishChanged(fresh(), { slug: "app-abc123", publishedVersionId: "v1", publishedAt: at });
     const offline = publishChanged(published, { slug: "app-abc123", publishedVersionId: null, publishedAt: null });
     expect(offline.project).toMatchObject({ slug: "app-abc123", publishedVersionId: null, publishedAt: null });
+  });
+});
+
+describe("narrow screens: one pane at a time (SPEC §1.2)", () => {
+  const created = (state: WorkspaceState) =>
+    apply(state, { type: "version.created", version: version(1), files: { "index.html": "x" } });
+
+  it("starts on the chat", () => {
+    expect(fresh()).toMatchObject({ mobilePane: "chat", previewUnseen: false });
+  });
+
+  it("a run brings the chat up, where its progress shows", () => {
+    const onPreview = setMobilePane(fresh(), "preview");
+    expect(beginRun(onPreview, { trigger: "message", message: "改一下" }, now).mobilePane).toBe("chat");
+  });
+
+  it("marks the preview when a version arrives while the chat is shown, until it is opened", () => {
+    const state = created(running());
+    expect(state.previewUnseen).toBe(true);
+    const opened = setMobilePane(state, "preview");
+    expect(opened).toMatchObject({ mobilePane: "preview", previewUnseen: false });
+    // Going back to the chat does not bring the mark back.
+    expect(setMobilePane(opened, "chat").previewUnseen).toBe(false);
+  });
+
+  it("does not mark a version that arrives while the preview is shown", () => {
+    const state = setMobilePane(running(), "preview");
+    expect(created(state).previewUnseen).toBe(false);
+  });
+
+  it("a restore marks the preview too", () => {
+    const state = versionRestored(fresh(), {
+      version: version(2),
+      files: { "index.html": "y" },
+      project,
+      message: message({ id: "card", role: "system", kind: "version" }),
+    });
+    expect(state.previewUnseen).toBe(true);
   });
 });

@@ -2,14 +2,17 @@
 
 import { ArrowUpIcon, Loader2Icon } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useRef, useState, useTransition, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, useTransition, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { refreshQuota, useQuota } from "@/hooks/use-quota";
 import { storePendingPrompt } from "@/hooks/use-run";
 import { MAX_USER_MESSAGE_CHARS } from "@/lib/agents/schemas";
 import { readApiError } from "@/lib/api-error";
+import { quotaHint } from "@/lib/ratelimit";
+import { cn } from "@/lib/utils";
 
 const EXAMPLES = [
   "做一个番茄钟，可以设置专注时长，并统计今天完成的番茄数",
@@ -27,12 +30,20 @@ export function HomeComposer() {
   const [requesting, setRequesting] = useState(false);
   const [navigating, startNavigation] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const quota = useQuota();
+  const exhausted = quota !== null && quota.remaining === 0;
+
+  // This page stays mounted in the background; coming back to it (or a new
+  // day) may change the count.
+  useEffect(() => {
+    void refreshQuota();
+  }, []);
 
   const prompt = text.trim();
   const creating = requesting || navigating;
 
   const create = async () => {
-    if (!prompt || creating) return;
+    if (!prompt || creating || exhausted) return;
     setRequesting(true);
     setError(null);
     try {
@@ -43,6 +54,7 @@ export function HomeComposer() {
       });
       if (!response.ok) {
         const failure = await readApiError(response);
+        if (failure?.code === "rate_limited" || failure?.code === "budget_exceeded") void refreshQuota();
         throw new Error(failure?.message ?? `创建失败（${response.status}），请稍后重试。`);
       }
       const { id } = (await response.json()) as { id: string };
@@ -92,8 +104,15 @@ export function HomeComposer() {
           className="min-h-20 resize-none border-0 p-1 shadow-none focus-visible:ring-0"
         />
         <div className="mt-2 flex items-center justify-between gap-3">
-          <p className="text-xs text-muted-foreground">Enter 开始生成，Shift + Enter 换行</p>
-          <Button type="submit" disabled={!prompt || creating}>
+          <p className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+            <span className="max-md:hidden">Enter 开始生成，Shift + Enter 换行</span>
+            {quota && (
+              <span className={cn(exhausted && "text-destructive")} data-testid="quota-hint">
+                {quotaHint(quota)}
+              </span>
+            )}
+          </p>
+          <Button type="submit" disabled={!prompt || creating || exhausted} className="shrink-0">
             {creating ? <Loader2Icon className="animate-spin" /> : <ArrowUpIcon />}
             {creating ? "正在创建" : "开始生成"}
           </Button>

@@ -37,7 +37,7 @@ export function CodePanel() {
 
   return (
     <div className="flex h-full min-h-0">
-      <nav className="w-44 shrink-0 overflow-y-auto border-r p-2" aria-label="文件">
+      <nav className="w-44 shrink-0 overflow-y-auto border-r p-2 max-md:w-28 max-md:p-1" aria-label="文件">
         <ul className="space-y-0.5">
           {paths.map((path) => (
             <li key={path}>

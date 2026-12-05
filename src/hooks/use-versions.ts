@@ -60,6 +60,8 @@ export class VersionController {
   /** Shows a version read-only in the preview and the code tab. */
   view = async (versionId: string): Promise<void> => {
     const generation = ++this.generation;
+    // On a narrow screen "查看" from a chat card has to bring the preview up.
+    this.store.getState().setMobilePane("preview");
     const state = this.store.getState();
     if (state.version?.id === versionId) {
       state.exitViewing();
