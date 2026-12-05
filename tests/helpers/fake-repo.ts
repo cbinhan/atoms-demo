@@ -5,6 +5,7 @@ import type {
   FinishRunInput,
   NewMessage,
   ProjectPatch,
+  PublishedApp,
   Repo,
   RunTrigger,
   StartRunInput,
@@ -21,7 +22,8 @@ import type {
 
 /**
  * In-memory `Repo` with the same rules as the real one: one running run per
- * project, final statuses only replace `running`, a commit is all or nothing.
+ * project, final statuses only replace `running`, a commit is all or nothing,
+ * slugs are unique.
  */
 
 export type FakeRun = {
@@ -284,5 +286,48 @@ export class FakeRepo implements Repo {
     const dto = toDTO(input.message);
     this.messages.push(structuredClone(dto));
     return dto;
+  }
+
+  async publishProject(projectId: string, input: { slug: string; now: Date }): Promise<ProjectDTO | null> {
+    this.enter("publishProject");
+    const project = this.project(projectId);
+    if (project.currentVersionId === null) return null;
+    const slug = project.slug ?? input.slug;
+    for (const other of this.projects.values()) {
+      if (other.id !== projectId && other.slug === slug) {
+        throw Object.assign(new Error("duplicate slug"), { code: "23505" });
+      }
+    }
+    project.slug = slug;
+    project.publishedVersionId = project.currentVersionId;
+    project.publishedAt = input.now.toISOString();
+    this.touch(project);
+    return this.strip(project);
+  }
+
+  async unpublishProject(projectId: string): Promise<ProjectDTO> {
+    this.enter("unpublishProject");
+    const project = this.project(projectId);
+    project.publishedVersionId = null;
+    project.publishedAt = null;
+    this.touch(project);
+    return this.strip(project);
+  }
+
+  async getPublishedApp(slug: string): Promise<PublishedApp | null> {
+    this.enter("getPublishedApp");
+    for (const project of this.projects.values()) {
+      if (project.slug !== slug || project.publishedVersionId === null) continue;
+      const found = this.versions.get(project.publishedVersionId);
+      if (!found || found.version.projectId !== project.id) return null;
+      return structuredClone({
+        slug,
+        title: project.title,
+        icon: project.icon,
+        version: found.version,
+        files: found.files,
+      });
+    }
+    return null;
   }
 }

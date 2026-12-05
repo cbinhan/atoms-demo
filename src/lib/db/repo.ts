@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, desc, eq, gt, lt, max } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNotNull, lt, max, sql } from "drizzle-orm";
 
 import type { ProjectPlan } from "@/lib/agents/schemas";
 import { getDb, type Db } from "@/lib/db/client";
@@ -114,6 +114,15 @@ export type CommitVersionResult = {
   messages: MessageDTO[];
 };
 
+/** A published app as `/p/[slug]` serves it: the published version, not the current one. */
+export type PublishedApp = {
+  slug: string;
+  title: string;
+  icon: string | null;
+  version: VersionDTO;
+  files: Record<string, string>;
+};
+
 export type FinishRunInput = RunTotals & {
   status: FinalRunStatus;
   error?: string | null;
@@ -148,6 +157,17 @@ export interface Repo {
   commitVersion(input: CommitVersionInput): Promise<CommitVersionResult>;
   /** Sets the final status of a run that is still running. */
   finishRun(runId: string, input: FinishRunInput): Promise<MessageDTO | null>;
+
+  /**
+   * Publishes the current version, in one statement (SPEC §9): `slug` is only
+   * used when the project has none yet. Null when there is no current
+   * version. A slug that is already taken fails with a unique violation.
+   */
+  publishProject(projectId: string, input: { slug: string; now: Date }): Promise<ProjectDTO | null>;
+  /** Takes the project offline; the slug stays. */
+  unpublishProject(projectId: string): Promise<ProjectDTO>;
+  /** Null unless a project with this slug is published. */
+  getPublishedApp(slug: string): Promise<PublishedApp | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +443,64 @@ export function createRepo(db: Db): Repo {
       }
       await update;
       return null;
+    },
+
+    async publishProject(projectId, { slug, now }) {
+      const [row] = await db
+        .update(projects)
+        .set({
+          // Keeps the slug of an earlier publish, so the link never changes.
+          slug: sql`coalesce(${projects.slug}, ${slug})`,
+          publishedVersionId: sql`${projects.currentVersionId}`,
+          publishedAt: now,
+        })
+        .where(and(eq(projects.id, projectId), isNotNull(projects.currentVersionId)))
+        .returning();
+      return row ? toProjectDTO(row) : null;
+    },
+
+    async unpublishProject(projectId) {
+      const [row] = await db
+        .update(projects)
+        .set({ publishedVersionId: null, publishedAt: null })
+        .where(eq(projects.id, projectId))
+        .returning();
+      return toProjectDTO(requireRow(row, "project"));
+    },
+
+    async getPublishedApp(slug) {
+      const [row] = await db
+        .select({
+          slug: projects.slug,
+          title: projects.title,
+          icon: projects.icon,
+          version: {
+            id: versions.id,
+            projectId: versions.projectId,
+            number: versions.number,
+            summary: versions.summary,
+            source: versions.source,
+            issues: versions.issues,
+            createdAt: versions.createdAt,
+          },
+          files: versions.files,
+        })
+        .from(projects)
+        // Both conditions: the published version must belong to this project.
+        .innerJoin(
+          versions,
+          and(eq(versions.id, projects.publishedVersionId), eq(versions.projectId, projects.id)),
+        )
+        .where(eq(projects.slug, slug))
+        .limit(1);
+      if (!row?.slug) return null;
+      return {
+        slug: row.slug,
+        title: row.title,
+        icon: row.icon,
+        version: toVersionDTO(row.version),
+        files: row.files,
+      };
     },
   };
 }

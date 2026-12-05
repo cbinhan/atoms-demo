@@ -145,6 +145,9 @@ export type VersionFilesDTO = { version: VersionDTO; files: Record<string, strin
 /** `POST /api/projects/:id/versions/:vid/restore`: the new version and its card. */
 export type RestoreResultDTO = VersionFilesDTO & { project: ProjectDTO; message: MessageDTO };
 
+/** `POST` and `DELETE /api/projects/:id/publish`: the project with its publish fields. */
+export type PublishResultDTO = { project: ProjectDTO };
+
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
