@@ -329,7 +329,15 @@
       - reload 后仍是 5 条；先跳到 about:blank 再重新打开文件，仍是 5 条。
 
       Safari 的自动化窗口和日常浏览隔离，会话结束后数据就清空，所以“退出 Safari 再打开”没有覆盖到，列入手动验证。Safari 在 file:// 下 localStorage 可用，README 不需要专门写 Safari；README 里已有通用的兜底说明（数据丢失时改用 Chrome，或在目录里运行 `npx serve`）。
-- 线上验证：待完成。
+- 线上验证（2026-12-04）：
+  - 本步没有改表结构，不需要迁移；Vercel 配置不变。
+  - Claude 完成：push `4ed9e3e..82c4c1f`（6 个提交），Vercel 自动部署成功。
+  - Claude 复核，14 项全部通过（都不调用模型，也不往生产库写数据）：
+    - `/p/no-such-app-zz9` 和不合法的 `/p/BAD_Slug` 都显示 404 页面：标题“应用不存在 · Atoms Demo”，带 noindex，状态码 200（原因见上）。不存在的路由 `/nope-zz9` 仍是 404。
+    - 首页 200 并下发 `atoms_aid`；`/api/health` 返回 `{"ok":true,"db":"ok",…}`。
+    - `/vendor/{tailwind,lucide,chart}.js` 都是 200、`application/javascript`（导出时从这里取库）。
+    - 不是自己的项目：没有 cookie 或带新 cookie 时，publish 的 POST 和 DELETE 都返回 404“这个项目不存在，或仅创建者可见。”；id 不合法时也是 404。
+  - 你在浏览器里用真实模型验证：待完成。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）
