@@ -6,7 +6,7 @@ import { MOCK_APP_FILES, MOCK_APP_JS_RUNTIME_ERROR } from "@/lib/llm/mock-app";
 import type { Llm } from "@/lib/llm/types";
 import { BUDGET_EXCEEDED_TEXT, IN_FLIGHT_TOKEN_RESERVE, RATE_LIMITED_TEXT, utcDayStart } from "@/lib/ratelimit";
 
-import { FakeRepo } from "../../helpers/fake-repo";
+import { FakeRepo, type FakeRun } from "../../helpers/fake-repo";
 import { alexReply, scriptedLlm } from "../../helpers/scripted-llm";
 
 /**
@@ -31,7 +31,11 @@ vi.mock("next/server", () => ({
     env.afterTasks.push(task);
   },
 }));
-vi.mock("@/lib/db/repo", () => ({ getRepo: () => env.repo }));
+// The real module's constants (the zombie card's text), with the fake repo.
+vi.mock("@/lib/db/repo", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/db/repo")>()),
+  getRepo: () => env.repo,
+}));
 vi.mock("@/lib/llm/provider", () => ({ getLlm: () => env.llm }));
 vi.mock("@/lib/env", () => ({ getEnv: () => env.limits }));
 vi.mock("@/lib/identity", () => ({
@@ -313,19 +317,28 @@ describe("POST /api/projects/[id]/runs", () => {
 
 describe("POST /api/projects/[id]/runs: daily quota (SPEC §10)", () => {
   /** Earlier runs of today, in another project so that none blocks this one. */
-  const seedToday = (count: number, fields: { ownerId?: string; ipHash?: string; tokensOut?: number } = {}) => {
+  type SeedFields = Partial<Pick<FakeRun, "ownerId" | "ipHash" | "tokensOut" | "status" | "versionId">>;
+  const seedToday = (count: number, fields: SeedFields = {}) => {
     for (let i = 0; i < count; i++) {
       repo.seedRun({
         id: `earlier-${repo.runs.size}`,
         projectId: "other-project",
         // A moment ago: still today unless the test runs across midnight UTC.
         startedAt: new Date(Date.now() - 1000 - i),
-        ownerId: fields.ownerId ?? "owner-1",
-        ipHash: fields.ipHash ?? "ip-hash",
-        tokensOut: fields.tokensOut ?? 0,
+        ownerId: "owner-1",
+        ipHash: "ip-hash",
+        tokensOut: 0,
+        ...fields,
       });
     }
   };
+
+  async function expectAccepted() {
+    const response = await post(message("再做一个"));
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    await env.afterTasks[0];
+  }
 
   let logged: ReturnType<typeof vi.spyOn>;
   beforeEach(() => {
@@ -402,6 +415,57 @@ describe("POST /api/projects/[id]/runs: daily quota (SPEC §10)", () => {
     await expectRefused("rate_limited", RATE_LIMITED_TEXT);
     // The refusal counted again to name the limit.
     expect(quiet).toHaveBeenCalledTimes(2);
+  });
+
+  describe("runs given back (failed without a version)", () => {
+    it("does not count a failed run that produced no version", async () => {
+      env.limits.RATE_LIMIT_RUNS_PER_DAY = 2;
+      seedToday(1);
+      seedToday(1, { status: "failed", tokensOut: 4_000 });
+      await expectAccepted();
+    });
+
+    it("counts a run the user stopped", async () => {
+      env.limits.RATE_LIMIT_RUNS_PER_DAY = 2;
+      seedToday(1);
+      seedToday(1, { status: "cancelled" });
+      await expectRefused("rate_limited", RATE_LIMITED_TEXT);
+    });
+
+    it("gives back at most 3 a day", async () => {
+      env.limits.RATE_LIMIT_RUNS_PER_DAY = 2;
+      seedToday(5, { status: "failed" });
+      await expectRefused("rate_limited", RATE_LIMITED_TEXT);
+    });
+
+    it("gives runs back to the IP too, with the same cap", async () => {
+      env.limits.RATE_LIMIT_RUNS_PER_IP_PER_DAY = 3;
+      seedToday(2, { ownerId: "someone-else" });
+      seedToday(3, { ownerId: "someone-else", status: "failed" });
+      await expectAccepted();
+    });
+
+    it("gives back a crashed run before any sweep has failed it", async () => {
+      env.limits.RATE_LIMIT_RUNS_PER_DAY = 1;
+      // Still marked running, past the zombie window: the first check already
+      // gives it back, and the sweep in startRun fails it before the insert.
+      repo.seedRun({
+        id: "crashed",
+        projectId: "other-project",
+        startedAt: new Date(Date.now() - 7 * 60 * 1000),
+        status: "running",
+        ownerId: "owner-1",
+        ipHash: "ip-hash",
+      });
+      await expectAccepted();
+      expect(repo.runs.get("crashed")?.status).toBe("failed");
+    });
+
+    it("still counts the tokens of a run given back against the site's budget", async () => {
+      env.limits.GLOBAL_DAILY_TOKEN_BUDGET = 10_000;
+      seedToday(1, { status: "failed", tokensOut: 10_000 });
+      await expectRefused("budget_exceeded", BUDGET_EXCEEDED_TEXT);
+    });
   });
 
   it("checks the owner before the quota: a stranger gets 404, not 429", async () => {

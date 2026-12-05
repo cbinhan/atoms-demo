@@ -4,7 +4,7 @@ import { quotaSnapshot, refreshQuota } from "@/hooks/use-quota";
 import { RunController } from "@/hooks/use-run";
 import { jsonError } from "@/lib/api-error";
 import { RATE_LIMITED_TEXT, type QuotaDTO } from "@/lib/ratelimit";
-import type { WorkspaceDTO } from "@/lib/sse/events";
+import type { RunEvent, WorkspaceDTO } from "@/lib/sse/events";
 import { createWorkspaceStore, LOCAL_USER_MESSAGE_ID } from "@/stores/workspace-store";
 
 /** How the workspace reacts when the server refuses a run for the quota. */
@@ -89,6 +89,49 @@ describe("RunController: a run refused for the quota", () => {
     new RunController(store, PROJECT_ID).start({ trigger: "message", message: "x" });
     await vi.waitFor(() => expect(store.getState().notice).not.toBeNull());
     expect(store.getState().notice?.request).toEqual({ trigger: "message", message: "x" });
+  });
+});
+
+describe("RunController: the count after a run", () => {
+  const sse = (events: RunEvent[]) =>
+    new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  const quotaRequests = () => requests.filter((url) => url === "/api/quota").length;
+
+  it("asks again once the run has ended: a failure without a version is given back", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        if (url === "/api/quota") return Response.json(quotaAnswer);
+        return sse([
+          { type: "run.started", runId: "r1" },
+          { type: "run.failed", runId: "r1", error: { code: "llm_error", message: "模型出错了", retryable: true } },
+        ]);
+      }),
+    );
+    const store = createWorkspaceStore(workspace);
+    new RunController(store, PROJECT_ID).start({ trigger: "message", message: "x" });
+    // Once when the server accepted the run, once when it ended.
+    await vi.waitFor(() => expect(quotaRequests()).toBe(2));
+    expect(store.getState().phase).toBe("idle");
+  });
+
+  it("asks again after waiting for a run whose stream broke off", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        if (url === "/api/quota") return Response.json(quotaAnswer);
+        if (url === `/api/projects/${PROJECT_ID}`) return Response.json(workspace);
+        return sse([{ type: "run.started", runId: "r1" }]);
+      }),
+    );
+    const store = createWorkspaceStore(workspace);
+    new RunController(store, PROJECT_ID).start({ trigger: "message", message: "x" });
+    await vi.waitFor(() => expect(requests).toContain(`/api/projects/${PROJECT_ID}`), { timeout: 3000 });
+    await vi.waitFor(() => expect(quotaRequests()).toBe(2));
   });
 });
 

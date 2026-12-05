@@ -156,7 +156,11 @@ export class RunController {
 
     if (!current() || refused) return;
     flush();
-    if (finished) return;
+    if (finished) {
+      // A run that failed without a version is given back.
+      void refreshQuota();
+      return;
+    }
 
     const stoppedByUser = controller.signal.aborted;
     this.store.getState().streamEnded();
@@ -192,6 +196,7 @@ export class RunController {
       const gaveUp = Date.now() - startedAt > SETTLE_GIVE_UP_MS;
       if (workspace && (!workspace.activeRun || gaveUp)) {
         this.store.getState().applySnapshot({ ...workspace, activeRun: null });
+        void refreshQuota();
         return;
       }
       if (gaveUp) return;

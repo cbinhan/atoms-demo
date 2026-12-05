@@ -14,7 +14,7 @@ import type {
   VersionWithFiles,
 } from "@/lib/db/repo";
 import { ZOMBIE_RUN_TEXT } from "@/lib/db/repo";
-import { checkQuota, type QuotaUsage } from "@/lib/ratelimit";
+import { chargedRuns, checkQuota, isRefundableRun, type QuotaUsage } from "@/lib/ratelimit";
 import type {
   ActiveRunDTO,
   MessageDTO,
@@ -219,16 +219,31 @@ export class FakeRepo implements Repo {
   }
 
   private usage({ ownerId, ipHash, since, now }: QuotaUsageInput): QuotaUsage {
-    const usage: QuotaUsage = { ownerRuns: 0, ipRuns: 0, tokens: 0, inFlightRuns: 0 };
+    const owner = { runs: 0, refundable: 0 };
+    const ip = { runs: 0, refundable: 0 };
+    let tokens = 0;
+    let inFlightRuns = 0;
     for (const run of this.runs.values()) {
       if (run.startedAt < since) continue;
-      if (run.ownerId === ownerId) usage.ownerRuns++;
-      if (run.ipHash === ipHash) usage.ipRuns++;
-      usage.tokens += run.tokensIn + run.tokensOut;
       const fresh = now.getTime() - run.startedAt.getTime() < ZOMBIE_AFTER_MS;
-      if (run.status === "running" && fresh) usage.inFlightRuns++;
+      const refundable = isRefundableRun({ status: run.status, versionId: run.versionId, stale: !fresh });
+      if (run.ownerId === ownerId) {
+        owner.runs++;
+        if (refundable) owner.refundable++;
+      }
+      if (run.ipHash === ipHash) {
+        ip.runs++;
+        if (refundable) ip.refundable++;
+      }
+      tokens += run.tokensIn + run.tokensOut;
+      if (run.status === "running" && fresh) inFlightRuns++;
     }
-    return usage;
+    return {
+      ownerRuns: chargedRuns(owner.runs, owner.refundable),
+      ipRuns: chargedRuns(ip.runs, ip.refundable),
+      tokens,
+      inFlightRuns,
+    };
   }
 
   /** Inserts a run directly, e.g. one of an earlier day or one that died. */

@@ -8,6 +8,10 @@
  * lock, so that requests sent at the same moment cannot all pass the check
  * (`repo.startRun`). Both sides read their thresholds from `QuotaLimits` and
  * count with the same usage query.
+ *
+ * A run that failed without producing a version is given back (it does not
+ * count against the runs per browser or per IP), up to `REFUNDS_PER_DAY`;
+ * its tokens still count against the site's budget.
  */
 
 export type QuotaLimits = {
@@ -18,9 +22,9 @@ export type QuotaLimits = {
 
 /** What has been used since the start of the current UTC day. */
 export type QuotaUsage = {
-  /** Runs started by this anonymous id. */
+  /** Runs charged to this anonymous id: those started today, less those given back (`chargedRuns`). */
   ownerRuns: number;
-  /** Runs started from this IP (by its hash). */
+  /** Runs charged to this IP (by its hash), counted the same way. */
   ipRuns: number;
   /** Tokens (in + out) recorded by every run of the site. */
   tokens: number;
@@ -51,6 +55,39 @@ export type QuotaDTO = {
  * tokens and reads a few thousand.
  */
 export const IN_FLIGHT_TOKEN_RESERVE = 30_000;
+
+/**
+ * Failed runs given back per day, for each anonymous id and each IP. Without
+ * a cap, an outage of the model provider would let one browser send any
+ * number of requests, every one of them given back.
+ */
+export const REFUNDS_PER_DAY = 3;
+
+/** What the quota needs to know about one run of the day. */
+export type QuotaRun = {
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  versionId: string | null;
+  /** Still `running` past the zombie window: the next sweep will fail it. */
+  stale: boolean;
+};
+
+/**
+ * Whether a run is given back: it failed without producing a version, for
+ * any reason (a crash, a model error, Alex breaking off after Mike's plan).
+ * A run still marked running past the zombie window is about to be failed
+ * that way, so it is given back already; otherwise the count would depend on
+ * whether a sweep has happened yet. A run the user stopped counts, and so
+ * does every run that produced a version or an answer.
+ */
+export function isRefundableRun(run: QuotaRun): boolean {
+  if (run.versionId !== null) return false;
+  return run.status === "failed" || (run.status === "running" && run.stale);
+}
+
+/** Runs that count against a limit: all of the day's, less those given back, up to the cap. */
+export function chargedRuns(runs: number, refundable: number): number {
+  return runs - Math.min(refundable, REFUNDS_PER_DAY);
+}
 
 /** UTC midnight is 08:00 in Beijing, which is what most users will read. */
 export const RATE_LIMITED_TEXT = "今日体验次数已用完，明天再来吧（每天北京时间 8:00 重置）。";

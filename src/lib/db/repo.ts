@@ -13,7 +13,7 @@ import {
   type Project,
   type Version,
 } from "@/lib/db/schema";
-import { IN_FLIGHT_TOKEN_RESERVE, type QuotaLimits, type QuotaUsage } from "@/lib/ratelimit";
+import { IN_FLIGHT_TOKEN_RESERVE, REFUNDS_PER_DAY, type QuotaLimits, type QuotaUsage } from "@/lib/ratelimit";
 import type { Issue } from "@/lib/runtime/bridge-messages";
 import type {
   ActiveRunDTO,
@@ -283,9 +283,15 @@ const ts = (date: Date) => sql`${date.toISOString()}::timestamptz`;
  */
 function quotaUsageSql({ ownerId, ipHash, since, now }: QuotaUsageInput): SQL {
   const freshAfter = new Date(now.getTime() - ZOMBIE_RUN_AFTER_MS);
+  // `isRefundableRun`: failed without a version, or about to be failed so by a sweep.
+  const refundable = sql`version_id is null
+    and (status = 'failed' or (status = 'running' and started_at <= ${ts(freshAfter)}))`;
+  // `chargedRuns`: all of the day's runs, less those given back, up to the cap.
   return sql`select
-      count(*) filter (where owner_id = ${ownerId})::int as owner_runs,
-      count(*) filter (where ip_hash = ${ipHash})::int as ip_runs,
+      (count(*) filter (where owner_id = ${ownerId})
+        - least(count(*) filter (where owner_id = ${ownerId} and ${refundable}), ${REFUNDS_PER_DAY}))::int as owner_runs,
+      (count(*) filter (where ip_hash = ${ipHash})
+        - least(count(*) filter (where ip_hash = ${ipHash} and ${refundable}), ${REFUNDS_PER_DAY}))::int as ip_runs,
       coalesce(sum(tokens_in + tokens_out), 0)::bigint as tokens,
       count(*) filter (where status = 'running' and started_at > ${ts(freshAfter)})::int as in_flight
     from runs

@@ -2,13 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import {
   BUDGET_EXCEEDED_TEXT,
+  chargedRuns,
   checkQuota,
   committedTokens,
   IN_FLIGHT_TOKEN_RESERVE,
   nextUtcDayStart,
   quotaHint,
   quotaLimitsFrom,
+  isRefundableRun,
   RATE_LIMITED_TEXT,
+  REFUNDS_PER_DAY,
   remainingRuns,
   secondsUntilReset,
   toQuotaDTO,
@@ -120,5 +123,39 @@ describe("quotaLimitsFrom", () => {
         GLOBAL_DAILY_TOKEN_BUDGET: 100,
       }),
     ).toEqual({ runsPerOwner: 2, runsPerIp: 5, dailyTokenBudget: 100 });
+  });
+});
+
+describe("runs given back", () => {
+  const run = (status: "running" | "succeeded" | "failed" | "cancelled", versionId: string | null = null, stale = false) => ({
+    status,
+    versionId,
+    stale,
+  });
+
+  it("gives back a run that failed without producing a version", () => {
+    // Before Mike answered, after Mike's plan, or with Alex half way: no version either way.
+    expect(isRefundableRun(run("failed"))).toBe(true);
+  });
+
+  it("gives back a run left running past the zombie window, which the next sweep fails", () => {
+    expect(isRefundableRun(run("running", null, true))).toBe(true);
+    expect(isRefundableRun(run("running", null, false))).toBe(false);
+  });
+
+  it("charges a run the user stopped, one that succeeded, and one that produced a version", () => {
+    expect(isRefundableRun(run("cancelled"))).toBe(false);
+    expect(isRefundableRun(run("succeeded"))).toBe(false); // e.g. Mike answered a question
+    expect(isRefundableRun(run("succeeded", "v1"))).toBe(false);
+    expect(isRefundableRun(run("failed", "v1"))).toBe(false);
+  });
+
+  it("gives back at most REFUNDS_PER_DAY runs a day", () => {
+    expect(REFUNDS_PER_DAY).toBe(3);
+    expect(chargedRuns(5, 0)).toBe(5);
+    expect(chargedRuns(5, 2)).toBe(3);
+    expect(chargedRuns(5, 3)).toBe(2);
+    expect(chargedRuns(5, 5)).toBe(2);
+    expect(chargedRuns(0, 0)).toBe(0);
   });
 });
