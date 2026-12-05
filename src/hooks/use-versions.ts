@@ -19,6 +19,9 @@ async function failureText(response: Response, fallback: string): Promise<string
   return error?.message ?? `${fallback}（${response.status}），请稍后重试。`;
 }
 
+/** A version could not be read; `message` is written for users. */
+export class VersionLoadError extends Error {}
+
 export class VersionController {
   /** Versions never change once stored, so their files are fetched once. */
   private readonly cache = new Map<string, VersionFilesDTO>();
@@ -30,6 +33,30 @@ export class VersionController {
     private readonly projectId: string,
   ) {}
 
+  /**
+   * A version with its files: the current one from the workspace, any other
+   * from the cache or the server. Rejects with text to show the user.
+   */
+  loadFiles = async (versionId: string): Promise<VersionFilesDTO> => {
+    const { version, files } = this.store.getState();
+    if (version?.id === versionId) return { version, files };
+    const cached = this.cache.get(versionId);
+    if (cached) return cached;
+
+    let found: VersionFilesDTO;
+    try {
+      const response = await fetch(`/api/projects/${this.projectId}/versions/${versionId}`, {
+        cache: "no-store",
+      });
+      if (!response.ok) throw new VersionLoadError(await failureText(response, "读取版本失败"));
+      found = (await response.json()) as VersionFilesDTO;
+    } catch (error) {
+      throw error instanceof VersionLoadError ? error : new VersionLoadError(NETWORK_ERROR);
+    }
+    this.cache.set(versionId, found);
+    return found;
+  };
+
   /** Shows a version read-only in the preview and the code tab. */
   view = async (versionId: string): Promise<void> => {
     const generation = ++this.generation;
@@ -40,30 +67,16 @@ export class VersionController {
       return;
     }
 
-    let found = this.cache.get(versionId);
-    if (!found) {
-      state.setViewLoading(versionId);
-      try {
-        const response = await fetch(`/api/projects/${this.projectId}/versions/${versionId}`, {
-          cache: "no-store",
-        });
-        if (!response.ok) {
-          const text = await failureText(response, "读取版本失败");
-          if (generation === this.generation) {
-            this.store.getState().setViewLoading(null);
-            toast.error(text);
-          }
-          return;
-        }
-        found = (await response.json()) as VersionFilesDTO;
-        this.cache.set(versionId, found);
-      } catch {
-        if (generation === this.generation) {
-          this.store.getState().setViewLoading(null);
-          toast.error(NETWORK_ERROR);
-        }
-        return;
+    if (!this.cache.has(versionId)) state.setViewLoading(versionId);
+    let found: VersionFilesDTO;
+    try {
+      found = await this.loadFiles(versionId);
+    } catch (error) {
+      if (generation === this.generation) {
+        this.store.getState().setViewLoading(null);
+        toast.error(error instanceof Error ? error.message : NETWORK_ERROR);
       }
+      return;
     }
     if (generation !== this.generation) return;
     this.store.getState().viewVersion(found);
@@ -103,8 +116,8 @@ export class VersionController {
 
 export const VersionControllerContext = createContext<VersionController | null>(null);
 
-/** `view`, `latest` and `restore` for the workspace this component is in. */
-export function useVersions(): Pick<VersionController, "view" | "latest" | "restore"> {
+/** `view`, `latest`, `restore` and `loadFiles` for the workspace this component is in. */
+export function useVersions(): Pick<VersionController, "view" | "latest" | "restore" | "loadFiles"> {
   const controller = useContext(VersionControllerContext);
   if (!controller) throw new Error("useVersions must be used inside a workspace");
   return controller;

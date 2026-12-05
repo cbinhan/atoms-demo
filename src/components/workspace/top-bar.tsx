@@ -4,6 +4,7 @@ import { ArrowLeftIcon } from "lucide-react";
 import Link from "next/link";
 
 import { Badge } from "@/components/ui/badge";
+import { ExportButton } from "@/components/workspace/export-button";
 import { PublishButton } from "@/components/workspace/publish-button";
 import { useWorkspace } from "@/stores/workspace-store";
 
@@ -29,6 +30,7 @@ export function TopBar() {
         {versionNumber === null ? "尚未生成" : `v${versionNumber}`}
       </Badge>
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <ExportButton />
         <PublishButton />
       </div>
     </header>

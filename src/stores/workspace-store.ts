@@ -73,6 +73,8 @@ export type WorkspaceState = {
   viewLoadingId: string | null;
   /** A version being restored; nothing else may change meanwhile. */
   restoringId: string | null;
+  /** A version being exported as a zip; one export at a time. */
+  exportingId: string | null;
   draft: Draft | null;
   phase: RunPhase;
   /** The user pressed stop and the run has not ended yet. */
@@ -119,6 +121,7 @@ export function initialState(workspace: WorkspaceDTO): WorkspaceState {
     viewing: null,
     viewLoadingId: null,
     restoringId: null,
+    exportingId: null,
     draft: null,
     phase: workspace.activeRun ? "settling" : "idle",
     stopping: false,
@@ -517,6 +520,7 @@ export type WorkspaceActions = {
   setRestoring: (versionId: string | null) => void;
   versionRestored: (result: RestoreResultDTO) => void;
   publishChanged: (project: PublishFields) => void;
+  setExporting: (versionId: string | null) => void;
 };
 
 export type WorkspaceStore = StoreApi<WorkspaceState & WorkspaceActions>;
@@ -540,6 +544,7 @@ export function createWorkspaceStore(workspace: WorkspaceDTO): WorkspaceStore {
     setRestoring: (versionId) => set({ restoringId: versionId }),
     versionRestored: (result) => set((state) => versionRestored(state, result)),
     publishChanged: (project) => set((state) => publishChanged(state, project)),
+    setExporting: (versionId) => set({ exportingId: versionId }),
   }));
 }
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { Badge } from "@/components/ui/badge";
+import { ExportButton } from "@/components/workspace/export-button";
 import { VersionButtons } from "@/components/workspace/version-buttons";
 import type { VersionSource } from "@/lib/sse/events";
 import { cn } from "@/lib/utils";
@@ -57,7 +58,10 @@ export function VersionsPanel() {
               </p>
               <p className="mt-1 break-words">{version.summary}</p>
             </div>
-            <VersionButtons versionId={version.id} />
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+              <VersionButtons versionId={version.id} />
+              <ExportButton versionId={version.id} compact />
+            </div>
           </li>
         );
       })}
