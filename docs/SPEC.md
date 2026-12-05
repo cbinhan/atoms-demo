@@ -637,7 +637,11 @@ type Issue = {
 - **`/p/[slug]` 页面**：服务端读取已发布版本，全屏渲染 PreviewFrame，应用数据的 scope 为 `pub:<slug>`。右下角有小标签“由 Atoms Demo 生成”，链接回首页。
   - 每次请求都读最新数据（`connection()`），更新发布和下线立即生效。`generateMetadata` 与页面通过 React `cache()` 共用一次查询。
   - OG 元数据：标题取项目标题，简介取已发布版本的摘要。
-  - 不存在或已下线时用 `notFound()` 显示友好的 404 页面（带 noindex）。**HTTP 状态码是 200**：开启 cacheComponents 后，页面骨架先以 200 发出，请求时才做的检查无法再改状态码。要返回真正的 404 只能在 proxy 里查库，代价是每次访问多一次查询，不值得（2026-12-04 决定）。
+  - 不存在或已下线时用 `notFound()` 显示友好的 404 页面，页面带 `<meta name="robots" content="noindex">`。**HTTP 状态码是 200**：开启 cacheComponents 后，响应以 200 开始，请求时才做的检查无法再改状态码。2026-12-04 用生产构建（`next build` + `next start`）实测了三种写法：
+    - 查询放在 Suspense 之外：构建失败（“uncached or runtime data accessed outside of `<Suspense>`”）。
+    - 同上，再加 `export const instant = false`（允许阻塞的路由）：能构建，但不存在的 slug 仍返回 200，带 noindex。
+    - 查询用 `"use cache"`，再加 `generateStaticParams`：第一次访问不存在的 slug 返回 200，结果被缓存后才返回 404；而且已发布的内容会被缓存，发布和下线都要主动失效缓存，否则“下线后立即 404”无法保证。
+    - 结论：在页面里做不到。要得到真正的 404，只能在 proxy 里查库，代价是每次访问多一次查询；不采用（2026-12-04 决定）。不存在的路由（例如 `/nope`）仍返回 404。
   - 公开页不收集运行错误，也没有问题条；应用数据保存失败时弹出提示。
   - 传给浏览器的只有 slug、版本 id 和文件，不暴露项目 id。
 - **导出代码**：
@@ -647,6 +651,7 @@ type Issue = {
   - **离线可用**：
     - 用到的白名单库（`public/vendor/` 下的文件，同源 fetch 获取）打进 zip 的 `vendor/` 目录。
     - HTML 文件中 `src` / `href` 属性指向白名单库的引用（`/vendor/x.js`、`vendor/x.js`、`./vendor/x.js`；`?v=1` 之类的后缀去掉）改写为相对这个 HTML 文件的路径：根目录下是 `vendor/x.js`，子目录下是 `../vendor/x.js`。
+    - 根路径形式的应用自身文件引用（例如 `/js/app.js`，预览允许这种写法）也改成相对路径，保留 `?…` / `#…` 后缀。否则在 file:// 下它会指向磁盘根目录。
     - 只改写标签属性，不改脚本、样式、注释和正文里的文字；非 HTML 文件原样导出。
     - 应用里如果有和白名单库同路径的文件（例如 `vendor/tailwind.js`），用平台的库覆盖。单文件上限 60KB，这样的文件不可能是真正的库。
     - 改写在 `lib/export/vendor-paths.ts`，是纯函数，要写单测。

@@ -11,7 +11,7 @@
 | 2 | 预览运行时 | ✅ | 2026-12-04 |
 | 3 | 智能体生成主流程 | ✅ | 2026-12-04 |
 | 4 | 对话迭代、版本管理、运行错误修复 | ✅ | 2026-12-04 |
-| 5 | 一键发布为公开应用 | ⬜ | |
+| 5 | 一键发布为公开应用 + 导出代码 ZIP | 🟡 | |
 | 6 | 上线加固 | ⬜ | |
 | 7 | 验收、文档与提交 | ⬜ | |
 
@@ -220,6 +220,116 @@
     - 首页 200；`/api/health` 返回 `{"ok":true,"db":"ok",…}`；`atoms_aid`（Secure、HttpOnly、SameSite=lax）和三个安全头都在；`/dev/runtime-lab` 返回 404。
     - 新浏览器 `GET /api/projects` 返回空列表；不存在的项目，版本列表、单个版本、恢复、fix run 都返回 404（恢复的响应体是“这个项目不存在，或仅创建者可见。”）；`issues` 为空的 fix 请求返回 400；工作区页面显示“这个项目不存在，或仅创建者可见”。
   - 你在浏览器里用真实模型验证，通过：生成 → 修改 → 提问不出新版本 → 查看 / 恢复旧版本 → 清空应用数据（问题条修复是可选项）。
+
+### Step 5 — 一键发布为公开应用 + 导出代码 ZIP（2026-12-04）
+
+- 完成：
+  - **发布（API）**：
+    - `POST /api/projects/:id/publish` 发布或更新发布，`DELETE` 下线。
+    - 只有所有者能操作，其他人一律 404；没有版本时返回 400 `validation_error`；下线可以重复调用。
+    - 逻辑在 `src/lib/publish.ts`（依赖注入 repo）。repo 新增 `publishProject`、`unpublishProject`、`getPublishedApp` 三个方法。
+    - 发布是一条原子 UPDATE：`slug = coalesce(slug, 新 slug)`，`published_version_id = current_version_id`，条件是当前版本不为空。
+  - **slug**（`src/lib/slug.ts`）：
+    - 格式是 `<ascii 化标题或 app>-<6 位 0-9a-z>`。
+    - 随机后缀用 `crypto.getRandomValues` 加拒绝采样生成，没有引入 nanoid。
+    - 撞上唯一约束时换一个重试，最多 5 次。
+  - **“当前版本是否比已发布版本新”**：`src/lib/publish-state.ts`，纯函数。
+  - **工作区顶栏**：
+    - “发布”一键发布，成功后弹层打开。
+    - 已发布时按钮显示“已发布”，有新版本时带一个橙点。弹层里有：
+      - 公开链接（复制、新标签页打开）；
+      - 有新版本时显示提示，“更新发布”可用；
+      - “下线”需要在弹层内二次确认。
+  - **`/p/[slug]`**：
+    - 全屏运行已发布的版本，应用数据的 scope 是 `pub:<slug>`。右下角“由 Atoms Demo 生成”链接回首页。
+    - `generateMetadata` 生成 OG 标签：标题取项目标题，简介取版本摘要。
+    - 不存在或已下线时显示友好的 404 页面（`not-found.tsx`，带 noindex）。
+    - 传给浏览器的只有 slug、版本 id 和文件，不暴露项目 id。
+  - **首页“我的项目”**：已发布的项目在行旁多一个“公开链接”按钮，新标签页打开。
+  - **导出代码 ZIP**（你在本步新增的需求）：
+    - 入口：顶栏“导出代码”导出当前版本；版本 Tab 每行有“导出”。
+    - 在浏览器里用 JSZip 打包，不新增 API：
+      - 当前版本的文件已在客户端，其他版本用现有的 `GET /versions/:vid` 读取（与“查看”共用缓存，`VersionController.loadFiles`）。
+      - 白名单库同源 fetch `/vendor/*.js`。
+    - zip 的内容：
+      - 版本的原始文件（不含 bridge、shim、`__ATOMS__`）；
+      - 用到的库，放在 `vendor/`；
+      - `README.md`：项目名、版本号与摘要、需求清单、打开方式、文件清单。
+      - 所有文件放在与文件名同名的顶层目录里，文件名为 `<slug 或 ascii 化标题>-v<N>.zip`。
+    - 路径改写（`src/lib/export/vendor-paths.ts`，纯函数）：
+      - 用 `scanHtml` 定位 `src` / `href` 属性。白名单库的引用改成相对当前 HTML 文件的路径，并去掉 `?v=` 之类的后缀。
+      - 根路径形式的应用自身文件引用（`/js/app.js`）也改成相对路径。
+      - 脚本、样式、注释、正文里的文字不动。
+    - 内容清单：`src/lib/export/bundle.ts`（纯函数）；打包和下载：`src/lib/export/zip.ts`。
+  - 新增依赖：`jszip` 3.10.2（你指定的），只在第一次导出时动态 import。
+- 与 SPEC 的差异及原因（都已同步进 SPEC §0.1、§1.2、§2.1、§2.2、§6.1、§9、§11）：
+  - **你确认过的**：
+    - 导出放在本步，作为第二个衍生能力；
+    - zip 内保留顶层目录；
+    - 应用里与平台库同路径的文件用平台库覆盖。
+  - **404 的状态码是 200**（你要求尽量返回真正的 404）。我用生产构建实测了三种写法：
+    - 查询放在 Suspense 之外：构建失败。
+    - 加 `instant = false`：能构建，但仍然返回 200。
+    - `"use cache"` 加 `generateStaticParams`：第一次访问 200，缓存后才是 404；而且发布和下线都要失效缓存。
+
+    结论是开启 cacheComponents 后，在页面里做不到。页面带 `<meta name="robots" content="noindex">`，已确认。原因和实测写进了 SPEC §9。不存在的路由（如 `/nope`）仍是 404。
+  - 导出时，根路径形式的应用自身文件引用也改成相对路径：SPEC 原来只写了 vendor。不改的话，`/js/app.js` 在 file:// 下会指向磁盘根目录，“双击 index.html 就能用”就不成立。
+  - 下线时 `published_at` 也一起清空；它的含义是“最近一次发布的时间”。
+  - 运行中的 run 不拦截发布：发布的总是此刻的当前版本。恢复版本进行中时不能发布。
+- 已知问题 / 待办：
+  - `/p/<slug>` 不存在或已下线时，HTTP 状态码是 200（原因见上），页面带 noindex。
+  - **开发模式**下，用链接预览机器人的 UA（如 `facebookexternalhit`）请求 `/p/<slug>` 时，终端会打印一条 Next.js 的 `InvariantError: Route "/p/[slug]" did not produce a static shell … This is a bug in Next.js`。响应本身正常：200，`<head>` 里有 OG 标签。生产构建（`next start`）用同样的请求不会出现。普通浏览器和 curl 都不会触发。
+  - 公开页不收集运行错误，也没有问题条；应用数据保存失败时会弹提示。
+  - plan 不按版本保存，所以导出旧版本时，README 里的需求清单是项目当前的，README 会注明这一点。
+  - 弹出的 toast 位于顶部中间，会短暂盖住右侧 Tab 栏（Step 3 起就是这样）；几秒后自动消失。
+  - 本地的 `APP_URL` 是 `http://localhost:3000`，所以在其他端口运行时 `og:url` 指向 3000；线上是实际域名。
+- 验证结果：
+  - `pnpm typecheck && pnpm lint && pnpm test` 全部通过（35 个测试文件，602 个用例），`pnpm build` 成功：`/p/[slug]` 和 `/project/[id]` 一样是 Partial Prerender。
+  - 新增测试：
+    - slug：ascii 化、拒绝采样、合法性。
+    - “当前版本是否更新”：6 种情况。
+    - 发布逻辑：首次发布、更新沿用 slug、没有版本、冲突重试、5 次后放弃、下线后重新发布沿用 slug、公开页读的是已发布版本。
+    - 发布路由：他人、没有 cookie、id 不合法时 404 且数据不变；没有版本 400；数据库出错 500；下线幂等。
+    - 路径改写：三种写法、后缀、引号、子目录、白名单外、注释和脚本里的文字、`/js/app.js`。
+    - zip 内容清单：命名、原样保留、只带用到的库、不含运行时、README 内容与改名、库路径覆盖。
+    - JSZip 打包后读回：条目清单完全一致、库按字节一致、只请求用到的库、库加载失败时整体失败。
+    - store 的 `publishChanged`。
+  - 中间提交 `d3d73a9`（只有发布）单独检出后，typecheck 和 572 个用例也通过。
+  - mock 模式（`MOCK_LLM=1`，dev 库），Claude 用两个独立的 headless Chrome 配置（所有者 / 访客，相当于两个浏览器）实测，32 项全部通过：
+    - 生成 v1 → 点“发布”：弹层出现 `/p/app-xxxxxx`，提示“已发布”。
+    - 访客打开公开链接：
+      - 应用可用，`__ATOMS__.projectId` 是 `pub:<slug>`，页面 HTML 里没有项目 id；
+      - 访客加一笔账（4 → 5），刷新后仍是 5；
+      - 所有者工作区里仍是 4 条，两边数据互相独立。
+    - 访客打开工作区 URL：显示“这个项目不存在，或仅创建者可见”；但仍能打开公开链接。
+    - 首页：该项目显示“已发布”和“公开链接”（新标签页）。
+    - 改出 v2：按钮出现橙点，弹层提示“当前版本 v2 比已发布的 v1 新…”。点“更新发布”后，访客刷新，`__ATOMS__.versionId` 变成 v2，访客数据仍是 5 条。
+    - 下线：先出现确认，再点“确认下线”；访客刷新后看到 404 页面，HTML 带 noindex。
+    - 重新发布：链接不变。
+    - OG：用 `facebookexternalhit` 请求时，`<head>` 里有 `og:title`（记账本）、`og:description`（版本摘要）、`og:type`、`og:site_name`。
+    - 不存在的 slug 和不合法的 slug 都显示 404 页面。
+    - API：
+      - 他人 POST / DELETE 返回 404；
+      - 没有版本时 POST 返回 400 和“还没有可以发布的版本，生成出第一个版本后再发布。”
+    - 导出：
+      - 顶栏导出得到 `app-xxxxxx-v2.zip`，版本 Tab 里 v1 的“导出”得到 `-v1.zip`。
+      - zip 内容：`index.html`、`styles.css`、`js/app.js`、`js/store.js`、`README.md`、`vendor/tailwind.js`、`vendor/lucide.js`。库与 `public/vendor/` 按字节一致；`index.html` 引用 `vendor/tailwind.js`、`vendor/lucide.js`；全文没有 `__ATOMS__`；v1 的 README 带“需求清单来自当前计划（当前版本 v2）”的说明。
+    - 主页面和公开页的控制台都没有报错和异常。
+  - **解压后从 file:// 打开**：
+    - **Chrome**：v1、v2 各 8 项全部通过（新的 Chrome 配置）：
+      - Tailwind 样式生效（按钮背景是 `oklch(0.596 0.145 163.225)`，卡片圆角 12px）；
+      - lucide 渲染出 10 个 `svg.lucide`，没有剩下的 `<i data-lucide>`；
+      - 表单能加一笔账（4 → 5），数据在原生 localStorage（`ledger:records`）；
+      - reload 后仍是 5 条；
+      - 只请求了 file:// 资源；没有异常和控制台报错或警告。
+    - **Safari 26.5.2**（通过 safaridriver，需要先在 Safari 设置里开启“允许远程自动化”）：v1、v2 各 7 项全部通过：
+      - file:// 下 localStorage 可读写；
+      - Tailwind 样式生效（与 Chrome 相同）；lucide 渲染出 10 个 `svg.lucide`；
+      - 表单能加一笔账（4 → 5），数据在 `ledger:records`；
+      - reload 后仍是 5 条；先跳到 about:blank 再重新打开文件，仍是 5 条。
+
+      Safari 的自动化窗口和日常浏览隔离，会话结束后数据就清空，所以“退出 Safari 再打开”没有覆盖到，列入手动验证。Safari 在 file:// 下 localStorage 可用，README 不需要专门写 Safari；README 里已有通用的兜底说明（数据丢失时改用 Chrome，或在目录里运行 `npx serve`）。
+- 线上验证：待完成。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）
