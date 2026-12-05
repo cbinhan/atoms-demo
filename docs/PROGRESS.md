@@ -374,6 +374,10 @@
   | IP 只存哈希 | ✅ | `runs.ip_hash = sha256(salt + ip)`，日志（包括 quota 行）里没有 IP 和匿名 ID。IP 取 `X-Forwarded-For` 的最后一段，IPv6 按 /64 计（见下面的“Step 6 补充”和 §4）。 |
   | `/dev/*` 生产环境 404 | ✅ | `src/app/dev/layout.tsx` 在生产构建中调用 `notFound()`，见验证结果。 |
 
+  - `/security-review`（你来运行，范围是没有 push 的 11 个提交）：**没有发现问题**，所以没有需要修复的。
+    - 它逐项检查了：所有项目路由和 `/project/[id]` 页面的归属校验、新增 SQL 全部使用参数绑定（唯一的原始 SQL 是固定的锁键）、清理僵尸时卡片只写进被清理 run 所在的项目、`GET /api/quota` 不返回别人的数据、sandbox 和 postMessage 校验、日志打码、错误页、复制链接的兜底，以及可注入的 `fetch` 只在测试里用到。
+    - 它明确不审查限流和资源消耗类问题（绕过限额、滥用退还、伪造 X-Forwarded-For、token 计数是否准确）。这些在本步的处理：IP 取最后一段并对 IPv6 按 /64 计、退还每天最多 3 次、全站 token 预算兜底；剩下的问题列在已知问题里（清 cookie 可以换一个新的匿名 ID，靠 IP 上限约束；崩溃的 run 不记 tokens；估算比例对中文偏少）。
+
 - 与 SPEC 的差异及原因（SPEC 已同步：§1.2、§2.2、§3、§4、§6.1、§6.3、§10、§11）：
   - `POST /api/projects` 也检查额度，但不消耗：用完时不该再创建一个无法生成的空项目。
   - 全站 token 预算给每个运行中的 run 预留 3 万 tokens：run 结束时才记账，不预留的话，同时发起的一批 run 都会通过。
