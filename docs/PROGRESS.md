@@ -6,20 +6,23 @@
 
 | Step | 内容 | 状态 | 完成日期 |
 |---|---|---|---|
-| 0 | 准备（手动） | ⬜ | |
+| 0 | 准备（手动） | ✅ | 2026-12-04 |
 | 1 | 工程骨架与首次上线 | ✅ | 2026-12-04 |
 | 2 | 预览运行时 | ✅ | 2026-12-04 |
 | 3 | 智能体生成主流程 | ✅ | 2026-12-04 |
 | 4 | 对话迭代、版本管理、运行错误修复 | ✅ | 2026-12-04 |
 | 5 | 一键发布为公开应用 + 导出代码 ZIP | ✅ | 2026-12-04 |
 | 6 | 上线加固 | ✅ | 2026-12-04 |
-| 7 | 验收、文档与提交 | 🟡 | |
+| 7 | 验收、文档与提交 | ✅ | 2026-12-05 |
 
 ## 线上信息
 
-- 线上地址：https://atoms-demo-alpha.vercel.app （部署在 Vercel，国内访问需代理）
+- 线上地址：https://atoms-demo-alpha.vercel.app （部署在 Vercel，国内访问可能需要代理）
 - GitHub：https://github.com/cbinhan/atoms-demo
-- 示例作品：
+- 示例作品（线上用真实模型生成并发布）：
+  - 番茄钟（工具）：https://atoms-demo-alpha.vercel.app/p/app-0xnkfa
+  - 记忆翻牌（游戏）：https://atoms-demo-alpha.vercel.app/p/app-ce0m98
+  - 个人支出看板（数据看板）：https://atoms-demo-alpha.vercel.app/p/app-stlu6a
 
 ## Step 记录
 
@@ -46,7 +49,8 @@
 - 已知问题 / 待办：
   - 开发模式下，首次访问页面会返回两条相同值的 `Set-Cookie: atoms_aid`（Expires 差 1 秒）；生产构建（`next start`）只有一条，无影响。
   - `eslint-config-next` 依赖的部分插件声明的 peer 是 eslint ≤ 9，但模板自带 eslint 10；pnpm 会报 peer 警告，lint 运行正常。
-  - **暂不做：绑定自定义域名、itdog 国内访问检测**（2026-12-04 决定）。原因：评审方会用代理访问，`*.vercel.app` 在代理下可以正常打开。线上直接使用 https://atoms-demo-alpha.vercel.app ，README 注明“国内访问需要代理”。SPEC §0.3、DEPLOY.md（改为附录）、BUILD_GUIDE、prompts 01/07 已同步，后续 Step 不再检查这两项。- 手动验证结果（本地，Claude 执行）：
+  - **暂不做：绑定自定义域名、itdog 国内访问检测**（2026-12-04 决定）。原因：评审方会用代理访问，`*.vercel.app` 在代理下可以正常打开。线上直接使用 https://atoms-demo-alpha.vercel.app ，README 注明“国内访问需要代理”。SPEC §0.3、DEPLOY.md（改为附录）、BUILD_GUIDE、prompts 01/07 已同步，后续 Step 不再检查这两项。
+- 手动验证结果（本地，Claude 执行）：
   - `pnpm typecheck && pnpm lint && pnpm test`（9 个用例）全部通过，`pnpm build` 成功（`.env.local` 中没有 `IP_HASH_SALT` 时也能构建）。
   - `next dev` 和 `next start`：`/api/health` 返回 `{"ok":true,"db":"ok"}`（连接 `.env.local` 中的 Neon 数据库）；首次访问下发 `atoms_aid`，生产模式带 `Secure`；带合法 cookie 时不再下发；非法 cookie 会被替换；首次请求中 `getOwnerId()` 已经能读到新 id（临时路由验证，已删除）；三个安全头齐全。
   - `pnpm db:migrate`（dev 分支）：本会话没有权限读取 `.env.local`，由你补好 `.env.local` 后执行完成。
@@ -494,6 +498,57 @@
 - 你在手机上用真实模型验证（线上 https），全部通过：
   - 创建 → 在“对话”里看生成进度 → 切到“预览”试用 → 回到“对话”提一个修改（比如换主题色），v2 确实变了 → 发布 → 点“复制链接”后提示“链接已复制” → 打开公开链接，应用可以正常使用；
   - 输入框下方的剩余次数随生成递减。
+
+### Step 7 — 验收、文档与提交（2026-12-04 至 12-05）
+
+- 完成：
+  - 首页示例（`d624e79`）：
+    - 先在本地用真实模型预跑。连 dev 库，`MOCK_LLM=0` 只在命令行覆盖，用 headless Chrome 驱动。
+    - 番茄钟、记忆翻牌、支出看板各跑 2 次，待办清单和单位换算各跑 1 次，共 8 次生成。
+    - 8 次都是一次 run 出 v1，自检一次通过，没有触发修复轮。每次 43–78 秒、11k–16k tokens。
+    - 每次都实测了核心交互，刷新后应用数据还在，截图外观正常，控制台没有报错。
+    - “制造运行错误 → 让 Alex 修复”预跑 1 次：出现问题条 `app.js:1 Uncaught TypeError`，修复后得到新版本，问题条消失。
+    - 首页去掉“记账本”和“习惯打卡”，换成记忆翻牌和支出看板。5 条示例覆盖工具、游戏、数据看板。
+  - 线上预检（Claude，只读，不调用模型，不写生产库）：12-04 执行 22 项，12-05 修复上线后重跑 21 项，都通过。见 `docs/ACCEPTANCE.md` 第 1 节。
+  - 线上验收：
+    - 你按 ACCEPTANCE 第 2 节的清单执行，并在手机上走了一遍。
+    - §0.1 的 8 行全部通过。
+    - 步骤 7 发现“恢复后被撤销的修改又回来了”，修复后用新项目重测通过，见下一节。
+  - 示例作品：
+    - 3 个应用由你在线上生成并发布，链接见“线上信息”。
+    - 12-05 Claude 用 headless Chrome 以访客身份复核，见 ACCEPTANCE 第 4 节。
+    - 3 个应用都能操作，刷新后数据还在。
+    - 页面不暴露项目 id，sandbox 没有 `allow-same-origin`。
+    - 1440px 和 390px 下都没有横向溢出，控制台没有报错。
+    - 你对番茄钟 v6 绿色的判断已复核：绿色只是休息状态的颜色（`.timer-card.is-break`），专注状态是玫红。
+  - 文档：
+    - 新建 `docs/ACCEPTANCE.md` 和 `docs/SUBMISSION.md`。
+    - 重写 `README.md`：按 prompt 的 8 节，另加“已知问题”；截图在 `docs/assets/`。
+    - README 的两张 Mermaid 图在 headless Chrome 里用 mermaid 12.4.1 渲染过，没有语法错误。GitHub 用的 mermaid 版本可能不同。
+- 与 SPEC 的差异及原因：
+  - 代理提示的措辞：按你 12-05 的决定，改为“部署在 Vercel，国内访问可能需要代理”。
+    - 已同步：SPEC §0.1 和 §0.3、DEPLOY.md、BUILD_GUIDE。
+    - 没改：prompts 01、07 是任务原文。
+    - 没改：上面 Step 1 记录里的原话是当时的记录。
+  - 与计划的差异：
+    - “制造错误 → 修复”的本地预跑只做了 1 次（计划 2 次）。线上验收步骤 6 又走了两轮，都通过。
+    - 步骤 1 和步骤 7 时的剩余次数没有记录，所以“少 7 次”没有逐个核对。
+    - 限额用完在线上实测过：重测当天 A 窗口用完 20 次，界面正确提示“北京时间 8:00 重置”。全站 token 预算没有在线上耗尽，由单测和 Step 6 的本地实测覆盖。
+- 已知问题 / 待办（README 和 SUBMISSION 的“已知问题”与此一致）：
+  - 计划里的需求只能追加，不能删除或替换。已列入后续规划的第一项，详见下一节。
+  - 迁移前的老版本大多没有计划快照，恢复它们时沿用当前计划。
+  - 生成应用的数据只存在当前浏览器，不跨设备。
+  - 自检后的自动修复轮在线上没有被触发过（真实模型的输出都一次通过了自检），这条路径由 mock 和单测验证。
+- 最终检查（2026-12-05）：
+  - 生产环境变量：你在 Vercel 确认了 5 个变量，类型都是 Secret；没有设置 `RATE_LIMIT_*` 和 `GLOBAL_DAILY_TOKEN_BUDGET`，用代码默认值。
+  - 生产库迁移：你在 Neon 确认迁移记录 3 行（0000–0002）。
+  - OpenRouter：你确认 key 设了 $50 的额度上限。
+  - 限流阈值：代码默认值是每个浏览器 20、每个 IP 100、全站每天 300 万 tokens，与 `.env.example` 一致。线上新身份的 `/api/quota` 返回 `remaining: 20`。
+  - 仓库：`gh repo view` 显示 PUBLIC。
+  - git 历史里只出现过 `.env.example`，是 SPEC §2.3 要求提交的空模板。
+  - 历史里形如 `sk-or-v1-…`、`postgres://…` 的字符串都是测试和脱敏逻辑里的假值，或正则。
+  - `pnpm typecheck && pnpm lint && pnpm test && pnpm build` 全部通过，43 个文件、710 个用例。
+  - README 和 SUBMISSION 的线上地址旁都有“部署在 Vercel，国内访问可能需要代理”。
 
 ### Step 7 验收中发现的问题：恢复版本后被撤销的需求又回来了（2026-12-05）
 

@@ -46,7 +46,7 @@
   3. 记下两个分支的连接串。
 - [ ] **OpenRouter**：充值 $20 左右，创建 API key 并设置额度上限。要用的模型是 `anthropic/claude-sonnet-5.5`（Alex）和 `anthropic/claude-haiku-5.5`（Mike），开工前到 openrouter.ai/models 确认它们仍然可用。
 - [ ] **Vercel、GitHub**：注册好账号；建议安装 `gh` 并执行 `gh auth login`。
-- [ ] ~~**自定义域名**~~（**暂不做**，见 SPEC §0.3）：线上先用 `*.vercel.app`。它在国内可能被拦截或限速，所以 README 和提交说明里要写明“部署在 Vercel，国内访问需要代理”。
+- [ ] ~~**自定义域名**~~（**暂不做**，见 SPEC §0.3）：线上先用 `*.vercel.app`。它在国内可能被拦截或限速，所以 README 和提交说明里要写明“部署在 Vercel，国内访问可能需要代理”。
 - [ ] **本地环境**：Node 22、git、`corepack enable`（启用 pnpm），然后按官方文档安装 Claude Code：https://code.claude.com/docs/en/quickstart
 - [ ] **体验一次 Atoms**（可选）：拿到额度后完整走一遍“描述 → 生成 → 修改 → 看版本 → 发布”，记下你觉得核心的交互。如果和 SPEC §0.2 有出入，开工前告诉 Claude Code 补充进 SPEC。不需要截图。
 - [ ] **放置工具包**：新建空目录，放入 `CLAUDE.md`、`docs/`、`.claude/`，执行 `git init`，再运行 `claude`。可以输入 `/context all` 确认 CLAUDE.md 已经加载。
