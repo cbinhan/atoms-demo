@@ -17,6 +17,7 @@ import {
   initialState,
   LOCAL_USER_MESSAGE_ID,
   progressText,
+  publishChanged,
   reduceRunEvent,
   reduceRunEvents,
   requestFailed,
@@ -468,5 +469,40 @@ describe("versions", () => {
     const state = applySnapshot(viewing, later);
     expect(state.versions.map((v) => v.number)).toEqual([3, 2, 1]);
     expect(state.viewing?.version.number).toBe(1);
+  });
+});
+
+describe("publishChanged", () => {
+  it("takes the publish fields and nothing else", () => {
+    const state = apply(
+      running(),
+      { type: "version.created", version: version(2), files: { "index.html": "v2" } },
+    );
+    // The server answered while a run was committing v2: its project still
+    // has v1 as the current version, and an older title.
+    const answer: ProjectDTO = {
+      ...project,
+      title: "旧标题",
+      currentVersionId: "v1",
+      slug: "app-abc123",
+      publishedVersionId: "v1",
+      publishedAt: at,
+    };
+    const next = publishChanged(state, answer);
+    expect(next.project).toMatchObject({
+      title: "临时标题",
+      currentVersionId: "v2",
+      slug: "app-abc123",
+      publishedVersionId: "v1",
+      publishedAt: at,
+    });
+    expect(next.version).toBe(state.version);
+    expect(next.phase).toBe("running");
+  });
+
+  it("taking it offline clears the published version and keeps the slug", () => {
+    const published = publishChanged(fresh(), { slug: "app-abc123", publishedVersionId: "v1", publishedAt: at });
+    const offline = publishChanged(published, { slug: "app-abc123", publishedVersionId: null, publishedAt: null });
+    expect(offline.project).toMatchObject({ slug: "app-abc123", publishedVersionId: null, publishedAt: null });
   });
 });

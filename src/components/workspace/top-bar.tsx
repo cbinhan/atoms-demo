@@ -4,6 +4,7 @@ import { ArrowLeftIcon } from "lucide-react";
 import Link from "next/link";
 
 import { Badge } from "@/components/ui/badge";
+import { PublishButton } from "@/components/workspace/publish-button";
 import { useWorkspace } from "@/stores/workspace-store";
 
 export function TopBar() {
@@ -27,6 +28,9 @@ export function TopBar() {
       <Badge variant={versionNumber === null ? "outline" : "secondary"} data-testid="version-badge">
         {versionNumber === null ? "尚未生成" : `v${versionNumber}`}
       </Badge>
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <PublishButton />
+      </div>
     </header>
   );
 }

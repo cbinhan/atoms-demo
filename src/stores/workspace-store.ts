@@ -426,6 +426,29 @@ export function versionRestored(state: WorkspaceState, result: RestoreResultDTO)
 }
 
 // ---------------------------------------------------------------------------
+// Publishing (SPEC §9)
+// ---------------------------------------------------------------------------
+
+export type PublishFields = Pick<ProjectDTO, "slug" | "publishedVersionId" | "publishedAt">;
+
+/**
+ * Takes the publish fields from the server's answer and nothing else: a run
+ * may be committing a new current version meanwhile, which its own events
+ * report.
+ */
+export function publishChanged(state: WorkspaceState, project: PublishFields): WorkspaceState {
+  return {
+    ...state,
+    project: {
+      ...state.project,
+      slug: project.slug,
+      publishedVersionId: project.publishedVersionId,
+      publishedAt: project.publishedAt,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Selectors
 // ---------------------------------------------------------------------------
 
@@ -493,6 +516,7 @@ export type WorkspaceActions = {
   exitViewing: () => void;
   setRestoring: (versionId: string | null) => void;
   versionRestored: (result: RestoreResultDTO) => void;
+  publishChanged: (project: PublishFields) => void;
 };
 
 export type WorkspaceStore = StoreApi<WorkspaceState & WorkspaceActions>;
@@ -515,6 +539,7 @@ export function createWorkspaceStore(workspace: WorkspaceDTO): WorkspaceStore {
     exitViewing: () => set((state) => exitViewing(state)),
     setRestoring: (versionId) => set({ restoringId: versionId }),
     versionRestored: (result) => set((state) => versionRestored(state, result)),
+    publishChanged: (project) => set((state) => publishChanged(state, project)),
   }));
 }
 

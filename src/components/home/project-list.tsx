@@ -1,5 +1,6 @@
 "use client";
 
+import { ExternalLinkIcon } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
@@ -7,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { ProjectSummaryDTO } from "@/lib/sse/events";
+import { publicPath } from "@/lib/slug";
 
 type State =
   | { status: "loading" }
@@ -74,11 +76,11 @@ export function ProjectList() {
       {state.status === "ready" && state.projects.length > 0 && (
         <ul className="space-y-2" data-testid="project-list">
           {state.projects.map((project) => (
-            <li key={project.id}>
+            <li key={project.id} className="flex items-stretch gap-2">
               <Link
                 href={`/project/${project.id}`}
                 prefetch={false}
-                className="flex items-center gap-3 rounded-lg border bg-background px-3 py-2.5 hover:bg-muted"
+                className="flex min-w-0 flex-1 items-center gap-3 rounded-lg border bg-background px-3 py-2.5 hover:bg-muted"
               >
                 <span aria-hidden className="text-lg">
                   {project.icon ?? "📄"}
@@ -92,6 +94,21 @@ export function ProjectList() {
                 {!project.hasVersion && <Badge variant="outline">尚未生成</Badge>}
                 {project.published && <Badge variant="secondary">已发布</Badge>}
               </Link>
+              {/* Beside the row, not inside it: links cannot nest. */}
+              {project.published && project.slug && (
+                <Button variant="outline" asChild className="h-auto shrink-0 px-2.5">
+                  <a
+                    href={publicPath(project.slug)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="打开公开链接"
+                    data-testid="project-public-link"
+                  >
+                    <ExternalLinkIcon />
+                    <span className="sr-only sm:not-sr-only">公开链接</span>
+                  </a>
+                </Button>
+              )}
             </li>
           ))}
         </ul>
