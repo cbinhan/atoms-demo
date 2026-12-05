@@ -22,12 +22,29 @@ export type TurnIo = {
   nextStepId: () => string;
 };
 
+/**
+ * Characters per token when a call's usage has to be guessed. Generated code
+ * runs at roughly 3.5–4 characters per token; 3 overestimates on purpose, as
+ * the guess counts against the daily budget (SPEC §10).
+ */
+export const ESTIMATED_CHARS_PER_TOKEN = 3;
+
+const estimateTokens = (chars: number) => Math.ceil(chars / ESTIMATED_CHARS_PER_TOKEN);
+
 export class AgentTurn {
   readonly messageId: string;
   readonly startedAt: number;
   readonly steps: ActivityStep[] = [];
+  /** Usage reported by the model for the calls that finished. */
   usage: LlmUsage = ZERO_USAGE;
   model: string | null = null;
+
+  /**
+   * Characters of the model call in progress, if any. A streamed call that
+   * breaks off (stopped, failed, timed out) never reports its usage, but the
+   * provider still bills what was sent and written; these give an estimate.
+   */
+  private pendingCall: { promptChars: number; outputChars: number } | null = null;
 
   private readonly segments: string[] = [];
 
@@ -67,9 +84,36 @@ export class AgentTurn {
     return this.segments.join("\n\n");
   }
 
+  /** A model call starts: until it reports its usage, `spent` estimates it. */
+  beginCall(promptChars: number): void {
+    this.pendingCall = { promptChars, outputChars: 0 };
+  }
+
+  /** Output received so far by the call in progress. */
+  addOutputChars(chars: number): void {
+    if (this.pendingCall) this.pendingCall.outputChars += chars;
+  }
+
+  /** The usage the model reported; it replaces the estimate of the call in progress. */
   addUsage(usage: LlmUsage, model: string): void {
     this.usage = addUsage(this.usage, usage);
     this.model = model;
+    this.pendingCall = null;
+  }
+
+  /**
+   * What this turn has cost: the reported usage plus an estimate for a call
+   * that has not reported (yet, or ever). This is what the run records. A
+   * call counts once output has arrived, i.e. the model has read the prompt;
+   * one that failed before that (a refused key, a network error) most likely
+   * cost nothing.
+   */
+  get spent(): LlmUsage {
+    if (!this.pendingCall || this.pendingCall.outputChars === 0) return this.usage;
+    return addUsage(this.usage, {
+      tokensIn: estimateTokens(this.pendingCall.promptChars),
+      tokensOut: estimateTokens(this.pendingCall.outputChars),
+    });
   }
 
   meta(): MessageMeta {

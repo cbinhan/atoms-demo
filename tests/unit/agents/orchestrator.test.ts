@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { fixRequestText } from "@/lib/agents/fix-request";
+import { ESTIMATED_CHARS_PER_TOKEN } from "@/lib/agents/turn";
 import {
   executeRun,
   NO_VERSION_TO_FIX_TEXT,
@@ -24,6 +25,9 @@ const GOOD_INDEX = '<!doctype html>\n<html><body><p id="out"></p><script src="js
 const GOOD_APP = 'document.getElementById("out").textContent = "hi";';
 const BAD_APP = 'document.getElementById("out".textContent = ;';
 const GOOD_FILES = { "index.html": GOOD_INDEX, "js/app.js": GOOD_APP };
+
+/** Tokens the run records for text whose usage the model never reported. */
+const estimated = (text: string) => Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
 
 type Launched = {
   repo: FakeRepo;
@@ -848,8 +852,32 @@ describe("executeRun: failures", () => {
     expect((await repo.listMessages("project-1")).map((m) => m.kind)).toEqual(["text", "plan", "error"]);
     expect(completed(events, "mike")).toBeDefined();
     expect(repo.runs.get(RUN_ID)?.error).toContain("llm_error");
-    // Mike's tokens are counted even though the run failed.
-    expect(repo.runs.get(RUN_ID)?.tokensIn).toBe(MIKE_USAGE.tokensIn);
+    // Mike's tokens are counted even though the run failed, and Alex's call,
+    // which broke off without reporting its usage, is estimated from its
+    // prompt and the output it had produced.
+    const alexCall = llm.calls.find((call) => call.agent === "alex");
+    expect(repo.runs.get(RUN_ID)).toMatchObject({
+      tokensIn: MIKE_USAGE.tokensIn + estimated((alexCall?.system ?? "") + (alexCall?.prompt ?? "")),
+      tokensOut: MIKE_USAGE.tokensOut + estimated('<file path="index.html">\n<p>半截'),
+    });
+  });
+
+  it("does not estimate a call that failed before any output", async () => {
+    const llm = scriptedLlm({
+      alex: [{ text: "", fail: new LlmError("模型服务鉴权失败，请联系站点维护者。", { retryable: false, status: 401 }) }],
+    });
+    const { repo, outcome } = await run({ llm });
+    expect(outcome.status).toBe("failed");
+    expect(repo.runs.get(RUN_ID)).toMatchObject({ tokensIn: MIKE_USAGE.tokensIn, tokensOut: MIKE_USAGE.tokensOut });
+  });
+
+  it("uses the reported usage, not the estimate, once a call finishes", async () => {
+    const { repo, outcome } = await run({ llm: scriptedLlm({ alex: [{ text: alexReply(GOOD_FILES) }] }) });
+    expect(outcome.status).toBe("succeeded");
+    expect(repo.runs.get(RUN_ID)).toMatchObject({
+      tokensIn: MIKE_USAGE.tokensIn + ALEX_USAGE.tokensIn,
+      tokensOut: MIKE_USAGE.tokensOut + ALEX_USAGE.tokensOut,
+    });
   });
 
   it("reports a model error from Mike", async () => {
@@ -1089,11 +1117,14 @@ describe("executeRun: a stop frees the project at once", () => {
 
     controller.abort();
     await settleMicrotasks();
-    // Mike's call and Alex's first round are known; the stuck repair is not.
+    // Mike's call and Alex's first round are known. The stuck repair has not
+    // reported, so it is estimated: its prompt, and the one chunk it wrote.
+    const repair = llm.calls.filter((call) => call.agent === "alex")[1];
+    const firstChunk = alexReply({ "js/app.js": GOOD_APP }).slice(0, 24);
     expect(repo.runs.get(RUN_ID)).toMatchObject({
       status: "cancelled",
-      tokensIn: MIKE_USAGE.tokensIn + ALEX_USAGE.tokensIn,
-      tokensOut: MIKE_USAGE.tokensOut + ALEX_USAGE.tokensOut,
+      tokensIn: MIKE_USAGE.tokensIn + ALEX_USAGE.tokensIn + estimated((repair?.system ?? "") + (repair?.prompt ?? "")),
+      tokensOut: MIKE_USAGE.tokensOut + ALEX_USAGE.tokensOut + estimated(firstChunk),
     });
     hold.open();
     await done;

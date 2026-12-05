@@ -135,6 +135,7 @@ export async function runAlexRound(input: AlexRoundInput, deps: AlexRoundDeps): 
   let model: string | null = null;
   let hitLengthCap = false;
 
+  turn.beginCall(input.context.system.length + input.context.prompt.length);
   const stream = llm.streamText({
     agent: "alex",
     purpose: input.purpose,
@@ -146,6 +147,7 @@ export async function runAlexRound(input: AlexRoundInput, deps: AlexRoundDeps): 
   try {
     for await (const part of stream) {
       if (part.type === "text") {
+        turn.addOutputChars(part.text.length);
         handle(parser.push(part.text));
       } else {
         usage = part.usage;
@@ -154,7 +156,8 @@ export async function runAlexRound(input: AlexRoundInput, deps: AlexRoundDeps): 
       }
     }
   } finally {
-    // Count what was used even if the stream broke off.
+    // The reported usage replaces the estimate. Without it (the stream broke
+    // off) the estimate stays and counts towards the run.
     if (model) turn.addUsage(usage, model);
   }
   signal.throwIfAborted();

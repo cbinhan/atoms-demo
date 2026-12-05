@@ -148,9 +148,12 @@ class RunState {
     return turn;
   }
 
-  /** Tokens of every model call that has returned so far, in any turn. */
+  /**
+   * Tokens of every model call so far, in any turn: as reported, or estimated
+   * for a call that is still streaming or broke off without reporting.
+   */
   get usage(): LlmUsage {
-    return this.turns.reduce((sum, turn) => addUsage(sum, turn.usage), ZERO_USAGE);
+    return this.turns.reduce((sum, turn) => addUsage(sum, turn.spent), ZERO_USAGE);
   }
 
   get models(): string[] {
