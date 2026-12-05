@@ -180,7 +180,7 @@ docs/
 
 **projects**
 
-- 字段：`id uuid pk`、`owner_id text`（建索引）、`title text`、`icon text`、`plan jsonb`（`ProjectPlan`，见 §5.2）、`current_version_id uuid`、`slug text unique`、`published_version_id uuid`、`published_at`、`created_at`、`updated_at`
+- 字段：`id uuid pk`、`owner_id text`（建索引）、`title text`、`icon text`、`plan jsonb`（`ProjectPlan`，见 §5.2；当前版本的计划，没有版本时为空）、`current_version_id uuid`、`slug text unique`、`published_version_id uuid`、`published_at`、`created_at`、`updated_at`
 
 **messages**
 
@@ -189,7 +189,7 @@ docs/
 
 **versions**
 
-- 字段：`id`、`project_id`（外键，级联删除）、`number int`、`files jsonb`（`Record<path, content>`）、`summary text`、`source`（generate / edit / fix / restore）、`issues jsonb`（自检后仍遗留的问题，可空）、`created_at`
+- 字段：`id`、`project_id`（外键，级联删除）、`number int`、`files jsonb`（`Record<path, content>`）、`summary text`、`source`（generate / edit / fix / restore）、`issues jsonb`（自检后仍遗留的问题，可空）、`plan jsonb`（`ProjectPlan`，这个版本对应的计划快照；迁移 0002 之前创建的版本可能为空）、`created_at`
 - 约束：`(project_id, number)` 唯一
 
 **runs**
@@ -205,7 +205,9 @@ docs/
   - 清理是一条语句：把状态改为 failed，同时为每个被改掉的 run 写一张 `role=system, kind=error` 的卡片，内容为“这次生成意外中断了，没有完成。”，code 为 `internal`。由用户消息触发的 run 会从同一个 run 的用户消息还原请求，可以重试；fix 触发的 run 没法还原 issues，卡片不带重试。只有真正改了状态的语句才写卡片，所以并发清理也不会产生重复卡片。
   - run 的终态只在它仍是 running 时写入，迟到的写入不会覆盖已有的终态。
 - 消息的 `created_at` 由应用侧生成，同一个 run 内严格递增。原因：同一个 batch 里的语句共用数据库的 `now()`，交给数据库生成的话，一起写入的消息没有先后。id 也在应用侧生成，这样 `agent.started` 里的 `messageId` 就是落库后的 id。
-- 版本只增不删。恢复的做法是把旧快照复制成一个新版本。恢复不是 run：它的版本卡片消息 `run_id` 为空。
+- 版本只增不删。恢复的做法是把旧快照（文件和计划）复制成一个新版本。恢复不是 run：它的版本卡片消息 `run_id` 为空。
+- `projects.plan` 始终等于当前版本的 plan 快照，没有版本时为空。两者只在 `commitVersion` 的同一个 batch 里一起写入（生成、修改、修复、恢复都经过这里），所以失败或被停止的 run 不会改动计划（§5.3）。
+  - 迁移 0002：给 versions 加 `plan` 列；把每个项目当前版本的快照回填为 `projects.plan`；还没有版本的项目把 `plan` 清空。更早的版本无法还原当时的计划，留空，恢复它们时按 §9 的退化规则处理。
 - `current_version_id` 和 `published_version_id` 必须属于同一个项目。这两列不设外键（和 versions 互相引用会形成循环外键），由 repo 层保证；`messages.run_id`、`runs.version_id` 同样不设外键。
 
 ## §4 匿名身份与权限
@@ -256,7 +258,7 @@ type MikeDecision = {
   targetFiles?: string[];     // edit：可能要改的文件
 };
 
-type ProjectPlan = {          // 存在 projects.plan 里
+type ProjectPlan = {          // 每个版本存一份快照（versions.plan），projects.plan 是当前版本的那份
   requirements: Array<{ id: string; text: string }>;  // id 依次为 R1、R2…，最多 40 条
   files: Array<{ path: string; purpose: string }>;
 };
@@ -266,6 +268,7 @@ type ProjectPlan = {          // 存在 projects.plan 里
   - 分配需求 id：create 时从 R1 重新编号；edit 时接着已有的最大编号往后排，id 不复用；
   - 对需求去重：去掉空白和句末标点、忽略大小写后相同的算同一条；超过 40 条时保留最新的 40 条；
   - 同步文件：第三个参数是合并后项目里实际存在的文件路径。计划里有但不存在的文件删掉（包括 Mike 规划了、Alex 没写的），新出现的文件以空 purpose 加入。
+- 需求 id 在一份计划内唯一。恢复后从恢复的那份计划继续编号，可能和被撤销的需求同号；id 只出现在上下文和导出的 README 里，不影响。
 - 交给模型的 schema（`mikeOutputSchema`）所有字段必填，可选字段用 null 表示，这样能用于严格的结构化输出；拿到后由 `normalizeDecision` 归一化成上面的 `MikeDecision`（标题截到 12 字、icon 取第一个字符、需求去重后最多 8 条、路径规范化并丢弃不合法的）。
 - 结构化输出优先用 AI SDK 的对象生成 API。模型不支持时，退化为“只输出 JSON → zod 校验 → 失败后带着错误信息重试一次”。这部分封装在 `llm/structured.ts`。
 
@@ -281,15 +284,15 @@ orchestrator 通过依赖注入接收 `llm`、`repo`、`emit`，这样可以用 
     decision = Mike(context)
     如果项目还没有版本：强制 intent = create（decision 里没有 brief 时用用户原话，没有标题时保留临时标题）
     如果项目已有版本而 intent = create：改成 edit（否则每条后续消息都会覆盖标题和计划）
-    create   → 写入 title、icon、plan，发送 project.updated
-    edit     → 用 mergePlan 合并新需求（brief 为空时用用户原话）
-    question → 展示 reply，然后结束，不产出版本
+    create   → 写入 title、icon，发送 project.updated；新计划（mergePlan）只在内存里交给 Alex
+    edit     → 用 mergePlan 合并新需求，同样只在内存里（brief 为空时用用户原话）
+    question → 展示 reply，然后结束，不产出版本，计划不变
 
 Alex(context) → 流式解析 → applyChanges（在当前版本的文件上合并）→ staticCheck
     如果有错误且本次 run 还没修过 → Alex 修复一轮 → 再 applyChanges → 再 staticCheck
     创建版本。仍有错误也照常创建，把问题存进 versions.issues，并在聊天里提示
+    版本带上 plan 快照（用 mergePlan 按结果同步文件列表），projects.plan 同步为这份快照
     更新 current_version_id，发送 version.created
-    用 mergePlan 同步文件变化
 ```
 
 自检与修复的细则：
@@ -299,9 +302,12 @@ Alex(context) → 流式解析 → applyChanges（在当前版本的文件上合
 - 距软超时不足 90 秒时跳过修复轮，带着问题创建版本。
 - 修复轮自己出错或超时：保留第一轮的结果，带着问题创建版本。用户主动停止则整个 run 取消，不产出版本。
 - 修复后仍超出 §8.1 的文件数量或大小限制：无法得到合规的文件表，run 失败并说明原因（§7 的“不能静默截断”优先于“照常创建”）。
-- 版本、项目的 `current_version_id` 与 plan、Alex 的消息、版本消息、run 的终态在一个 batch 里写入，要么都有要么都没有。开始提交后不再响应取消。
+- 版本（含 plan 快照）、项目的 `current_version_id` 与 plan、Alex 的消息、版本消息、run 的终态在一个 batch 里写入，要么都有要么都没有。开始提交后不再响应取消。
 - 版本的摘要取第一轮的 `<summary>`（它描述应用本身；修复轮的摘要只说明修了什么）。fix run 的第一轮就是修复，摘要说明修了什么。没有 `<summary>` 时按来源用默认摘要。
-- edit 合并后的计划只在内存里交给 Alex，和版本在同一个 batch 里落库：Alex 失败时计划里不会多出没有实现的需求。Mike 的 edit 消息是 `kind=text`（只有 reply，没有计划卡片）。
+- 计划只在产出版本时落库：create 的新计划和 edit 合并后的计划都只在内存里交给 Alex，作为版本的 plan 快照在同一个 batch 里写入。失败或被停止的 run 不改计划，即使 Mike 已经回复；这样计划里不会多出没有实现的需求。
+  - create 被停止或失败时，只留下 Mike 的计划卡片消息和已经写入的标题、图标（标题要在 Alex 开始前显示）；项目仍没有计划，下一次发送重新规划。
+  - fix run 沿用当前计划，只同步文件列表。
+  - Mike 的 edit 消息是 `kind=text`（只有 reply，没有计划卡片）。
 - 版本的 `source`：create → `generate`，edit → `edit`，fix → `fix`。
 
 ### §5.4 上下文
@@ -315,14 +321,17 @@ Alex(context) → 流式解析 → applyChanges（在当前版本的文件上合
 | plan（需求 + 文件职责） | ✓ | ✓ | ✓ |
 | 文件清单（路径 + 大小） | ✓ | ✓ | ✓ |
 | 文件全文 | | ✓ | 出错文件 + `index.html` |
-| 最近 3 轮摘要（用户原话截断到 500 字 + Alex 的 summary） | ✓ | ✓ | |
+| 最近 3 轮摘要（成功的 run，且在最近一次恢复之后；用户原话截断到 500 字 + Alex 的 summary） | ✓ | ✓ | |
 | 本轮任务（用户消息 / brief / issues） | ✓ | ✓ | ✓ |
 
 补充规则：
 
 - Alex 的“本轮任务”同时包含 Mike 的 brief 和用户原话，避免 brief 丢失细节。修改已有项目时还列出 Mike 的 `targetFiles`（只列存在的文件），并强调“只输出需要改动的文件，没有改动的文件会原样保留，删除用 `<delete>`，保留已有功能”。
 - “修复”列的问题标题区分来源：自检发现的问题，或预览运行时报出的错误（fix run）。fix 请求带了 `message` 时作为“用户补充”放进本轮任务。
-- “最近 3 轮”按 run 分组，不包含当前这一轮，也不包含没有任何 agent 结果的 run（失败或被停止的尝试不占名额）。Mike 直接回答的那一轮标注为“没有改动代码”。用户原话按字符（码点）截断。
+- “最近 3 轮”按 run 分组，不包含当前这一轮。只算成功结束的 run（产出了版本，或 Mike 直接回答）；失败或被停止的 run 不占名额，即使 Mike 已经回复，按这个 run 的错误卡片或“已停止”提示判断。Mike 直接回答的那一轮标注为“没有改动代码”。用户原话按字符（码点）截断。
+- 发生过恢复时，窗口只取最近一次恢复之后的 run，最多 3 轮；不足 3 轮也不往前补，恢复之前的轮次不会出现在窗口里。被撤销的修改如果还留在对话摘要里，模型会把它当成没做完的需求加回去（2026-12-04 线上验收：恢复到 v1 后，v6 又变回了 v2 的绿色）。
+  - 恢复之后不足 3 轮时，“最近的对话”开头写一句“用户已恢复到 vN，vN 之后的修改已撤销。”；恢复之后一轮都没有时，这一节只有这句话。恢复之后已有 3 轮时，窗口碰不到这次恢复，不再提示。
+  - 恢复卡片的 data 里没有 `restoredFrom`（这个字段加上之前的旧卡片）时，写成“用户恢复过旧版本，之前的修改已撤销。”。
 - Mike 的上下文里写明项目是否已有版本及当前版本号。
 
 Alex 的“文件全文”：总量在约 40k tokens 以内时放全部文件；超过时按 `targetFiles` → `index.html` → 它们引用的文件的顺序放，放满预算为止，其余文件只在清单里列出路径和大小。token 用 `ceil(字符数 / 3)` 粗略估算。
@@ -380,8 +389,8 @@ GET    /api/projects                            我的项目
 GET    /api/projects/:id                        项目 + 消息 + 当前版本文件 + 版本列表（不含文件）+ activeRun（仅所有者）
 POST   /api/projects/:id/runs                   发起 run，返回 SSE 流（§6.2）
 GET    /api/projects/:id/versions               版本列表（不含文件内容）
-GET    /api/projects/:id/versions/:vid          某个版本的文件
-POST   /api/projects/:id/versions/:vid/restore  恢复为新版本，返回新版本、文件、项目和版本卡片消息；有 running 的 run 时 409 busy
+GET    /api/projects/:id/versions/:vid          某个版本的文件和 plan 快照（没有快照时为 null）
+POST   /api/projects/:id/versions/:vid/restore  恢复为新版本，返回新版本、文件、plan 快照、项目和版本卡片消息；有 running 的 run 时 409 busy
 POST   /api/projects/:id/publish                发布或更新发布，返回 {project}；没有版本时 400 validation_error
 DELETE /api/projects/:id/publish                下线，返回 {project}；已下线时照常返回（幂等）
 GET    /api/quota                               今日额度 {remaining, blocked, resetsAt}（§10）
@@ -438,7 +447,7 @@ type RunEvent =
   | { type: 'run.cancelled'; runId: string };
 ```
 
-DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`messages.data` 用 `type` 字段区分形状：`plan`（计划卡片）、`code`（Alex 的结果：摘要、版本、遗留问题）、`version`（版本卡片）、`error`（错误码、是否可重试、原请求）、`notice`（系统提示）。`code` 的取值：`rate_limited`、`budget_exceeded`、`busy`、`llm_error`、`timeout`、`validation_error`、`not_found`、`internal`。
+DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`messages.data` 用 `type` 字段区分形状：`plan`（计划卡片）、`code`（Alex 的结果：摘要、版本、遗留问题）、`version`（版本卡片：版本 id、版本号、来源；恢复产生的还带源版本号 `restoredFrom`）、`error`（错误码、是否可重试、原请求）、`notice`（系统提示）。`code` 的取值：`rate_limited`、`budget_exceeded`、`busy`、`llm_error`、`timeout`、`validation_error`、`not_found`、`internal`。
 
 ### §6.3 生命周期
 
@@ -649,7 +658,10 @@ type Issue = {
   - 版本文件按 id 缓存在客户端（版本不会再变）。
 - **恢复**：把旧快照复制成新版本，`source='restore'`，摘要写“恢复自 v3”，并设为当前版本。
   - 逻辑在 `lib/versions.ts` 的 `restoreVersion`；不是 run，不调用模型。
-  - 复制 `files` 和 `issues`；plan 的文件列表按恢复后的文件同步，需求不变；写一条版本卡片消息（`run_id` 为空）。新版本、项目和消息在一个 batch 里写入（`commitVersion` 的 `runId` 为 null）。
+  - 复制 `files`、`issues` 和 `plan` 快照，`projects.plan` 改为这份快照：恢复同时撤销计划的变化。否则被撤销的需求留在计划里，下次修改时会被当成没实现的需求加回去。
+  - 源版本没有 plan 快照（迁移 0002 之前创建）时退化为原来的做法：沿用当前计划，只按恢复后的文件同步文件列表。
+  - 写一条版本卡片消息（`run_id` 为空，data 带源版本号 `restoredFrom`）。新版本、项目和消息在一个 batch 里写入（`commitVersion` 的 `runId` 为 null）。
+  - 之后的 run 里，“最近的对话”只取恢复之后的轮次，并说明已经恢复（§5.4）。
   - 有 running 的 run 时返回 409 `busy`（否则 run 提交时会覆盖恢复结果）；版本号唯一约束冲突（例如连点两次）也返回 409。
   - 客户端在生成进行中、或恢复请求还没返回时，不允许恢复和发送。
 - **发布**：
@@ -687,7 +699,7 @@ type Issue = {
     - 只改写标签属性，不改脚本、样式、注释和正文里的文字；非 HTML 文件原样导出。
     - 应用里如果有和白名单库同路径的文件（例如 `vendor/tailwind.js`），用平台的库覆盖。单文件上限 60KB，这样的文件不可能是真正的库。
     - 改写在 `lib/export/vendor-paths.ts`，是纯函数，要写单测。
-  - **README.md**（附在 zip 里）：项目名；版本号和摘要；需求清单（来自项目的 plan，plan 不按版本保存，所以导出旧版本时注明“这是项目当前的需求清单”）；打开方式：解压后双击 index.html，不需要联网或安装；数据保存在当前浏览器的 localStorage 里，和平台预览、公开链接里的数据互不相通。应用自己已有 `README.md` 时，说明文件改名为 `README.atoms.md`。
+  - **README.md**（附在 zip 里）：项目名；版本号和摘要；需求清单（优先用被导出版本的 plan 快照；版本没有快照（迁移 0002 之前创建）时用项目当前的 plan，并注明这是项目当前的需求清单，可能和这个版本不完全一致。当前版本的快照就是 `projects.plan`，其他版本的快照来自 `GET /versions/:vid`）；打开方式：解压后双击 index.html，不需要联网或安装；数据保存在当前浏览器的 localStorage 里，和平台预览、公开链接里的数据互不相通。应用自己已有 `README.md` 时，说明文件改名为 `README.atoms.md`。
   - **文件名**：`<slug 或 ascii 化标题>-v<版本号>.zip`，ascii 化规则与 slug 相同（没有 slug 的纯中文标题得到 `app-v3.zip`）。zip 里有一个与文件名同名的顶层目录，所有文件都在它下面。
   - zip 内容清单（路径与内容）由 `lib/export/bundle.ts` 的纯函数生成，`lib/export/zip.ts` 负责打包和下载；单测覆盖路径改写和 zip 内容清单。
 
@@ -731,9 +743,10 @@ type Issue = {
 - 解析器（含分块模糊测试）、applyChanges、assemble（含 lineMap）、bridge 消息 schema、staticCheck
 - mergePlan、上下文构建、slug、限流计算、统一错误格式、归属检查（`findOwnedProject`）
 - 发布：权限（非所有者 404、没有版本 400）、slug 冲突重试、“当前版本是否比已发布版本新”
-- 导出：vendor 路径改写、zip 内容清单（含 README）
+- 导出：vendor 路径改写、zip 内容清单（含 README；README 的需求清单优先用版本快照，没有快照时用当前计划并注明）
 - SSE 客户端解析
 - orchestrator：用 fake 的 llm 和 repo 测以下场景：create、edit、question、自检后修复、fix 触发；恢复（`lib/versions.ts`）会创建新版本
+- 恢复与计划（回归，2026-12-04）：生成 v1 → 修改出 v2（计划多一条需求）→ 恢复到 v1 → 再发一个无关修改。Mike 和 Alex 的上下文里不出现 v1 之后被撤销的需求和对话，有“用户已恢复到 v1”的说明；新版本的 plan 快照和 `projects.plan` 也不含被撤销的需求。另测：被停止或失败的 create、edit 不改计划，也不进入最近的对话；源版本没有快照时按退化规则恢复
 
 **Mock LLM（`MOCK_LLM=1`）**
 
