@@ -18,12 +18,12 @@ const envSchema = z
       .default(false),
     APP_URL: z.url().default("http://localhost:3000"),
     IP_HASH_SALT: z.string().min(1),
-    RATE_LIMIT_RUNS_PER_DAY: z.coerce.number().int().positive().default(30),
+    RATE_LIMIT_RUNS_PER_DAY: z.coerce.number().int().positive().default(20),
     RATE_LIMIT_RUNS_PER_IP_PER_DAY: z.coerce
       .number()
       .int()
       .positive()
-      .default(60),
+      .default(100),
     GLOBAL_DAILY_TOKEN_BUDGET: z.coerce
       .number()
       .int()

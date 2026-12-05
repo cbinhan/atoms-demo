@@ -16,8 +16,8 @@ describe("parseEnv", () => {
       MODEL_ENGINEER: "anthropic/claude-sonnet-5.5",
       MODEL_PLANNER: "anthropic/claude-haiku-5.5",
       APP_URL: "http://localhost:3000",
-      RATE_LIMIT_RUNS_PER_DAY: 30,
-      RATE_LIMIT_RUNS_PER_IP_PER_DAY: 60,
+      RATE_LIMIT_RUNS_PER_DAY: 20,
+      RATE_LIMIT_RUNS_PER_IP_PER_DAY: 100,
       GLOBAL_DAILY_TOKEN_BUDGET: 3_000_000,
     });
     expect(env.OPENROUTER_API_KEY).toBeUndefined();
@@ -31,7 +31,7 @@ describe("parseEnv", () => {
 
   it("treats empty strings as unset", () => {
     expect(() => parseEnv({ ...base, MOCK_LLM: "1", IP_HASH_SALT: "" })).toThrow(/IP_HASH_SALT/);
-    expect(parseEnv({ ...base, MOCK_LLM: "1", RATE_LIMIT_RUNS_PER_DAY: "" }).RATE_LIMIT_RUNS_PER_DAY).toBe(30);
+    expect(parseEnv({ ...base, MOCK_LLM: "1", RATE_LIMIT_RUNS_PER_DAY: "" }).RATE_LIMIT_RUNS_PER_DAY).toBe(20);
   });
 
   it("coerces numeric limits", () => {

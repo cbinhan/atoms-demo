@@ -170,8 +170,8 @@ docs/
 | `MOCK_LLM` | 否 | `0` | 设为 `1` 时用本地 mock，不调用真实模型 |
 | `APP_URL` | 否 | `http://localhost:3000` | |
 | `IP_HASH_SALT` | 是 | | IP 哈希的盐 |
-| `RATE_LIMIT_RUNS_PER_DAY` | 否 | `30` | 每个匿名 ID 每天可发起的 run 数 |
-| `RATE_LIMIT_RUNS_PER_IP_PER_DAY` | 否 | `60` | 每个 IP 每天可发起的 run 数 |
+| `RATE_LIMIT_RUNS_PER_DAY` | 否 | `20` | 每个匿名 ID 每天可发起的 run 数 |
+| `RATE_LIMIT_RUNS_PER_IP_PER_DAY` | 否 | `100` | 每个 IP 每天可发起的 run 数。要明显比上一项宽松：同一办公网络的人共用出口 IP（IPv6 按 /64 计，§4） |
 | `GLOBAL_DAILY_TOKEN_BUDGET` | 否 | `3000000` | 全站每天的 token 上限 |
 
 ---
