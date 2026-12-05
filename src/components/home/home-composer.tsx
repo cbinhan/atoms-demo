@@ -14,11 +14,13 @@ import { readApiError } from "@/lib/api-error";
 import { quotaHint } from "@/lib/ratelimit";
 import { cn } from "@/lib/utils";
 
+// Each of these produced a working first version with the real models,
+// without a repair round (Step 7). Re-check them after changing the prompts.
 const EXAMPLES = [
   "做一个番茄钟，可以设置专注时长，并统计今天完成的番茄数",
-  "做一个记账本，记录每天的收入和支出，按分类统计本月花销",
+  "做一个记忆翻牌小游戏：4×4 共 8 对卡片，翻开两张相同的就消除，记录步数和用时，并保存最好成绩",
+  "做一个个人支出看板：可以录入支出（金额、分类、日期），用图表展示本月各分类占比和最近 30 天的每日支出，首次打开时带一些示例数据",
   "做一个待办清单，支持优先级、截止日期和按完成情况筛选",
-  "做一个习惯打卡应用，用日历展示每个习惯的连续打卡天数",
   "做一个单位换算器，支持长度、重量和温度，并保留最近的换算记录",
 ] as const;
 
