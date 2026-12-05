@@ -12,7 +12,7 @@
 | 3 | 智能体生成主流程 | ✅ | 2026-12-04 |
 | 4 | 对话迭代、版本管理、运行错误修复 | ✅ | 2026-12-04 |
 | 5 | 一键发布为公开应用 + 导出代码 ZIP | ✅ | 2026-12-04 |
-| 6 | 上线加固 | ⬜ | |
+| 6 | 上线加固 | ✅ | 2026-12-04 |
 | 7 | 验收、文档与提交 | ⬜ | |
 
 ## 线上信息
@@ -344,6 +344,77 @@
     - 首页显示“已发布”和公开链接；另一个浏览器打开工作区显示“仅创建者可见”；
     - 下线 → 公开页 404 → 重新发布，链接不变（同一浏览器的访客数据还在，符合设计，见上）；
     - 顶栏和版本 Tab 导出 zip，解压后双击 `index.html`，Chrome 和 Safari 都正常，完全退出浏览器再打开数据仍在。
+
+### Step 6 — 上线加固（2026-12-04）
+
+- 完成：
+  - **限流与预算**（§10，按你的决定做成严格限流）：
+    - `src/lib/ratelimit.ts`：纯函数，前后端共用。按 UTC 自然日（北京时间 8:00 重置）统计三个维度：匿名 ID 的 run 数、IP 的 run 数、全站 tokens。每个运行中的 run 预留 3 万 tokens。个人维度先判断，匿名 ID 和 IP 用同一句文案。
+    - `repo.getQuotaUsage`：一条聚合查询。`repo.startRun` 在一个 batch 里依次执行 `pg_advisory_xact_lock`、清理全站僵尸、带条件的 `INSERT … SELECT`（条件和 `checkQuota` 相同），用户消息只在 run 插入成功时写入。用量子查询由同一个函数生成，两边口径一致。
+    - 路由：`POST /runs` 在归属检查之后预检，超限返回 429（统一错误格式 + `Retry-After` + 一行 `event: quota` 日志）；被 SQL 兜底拦下时重新查一次用量，再决定错误码。`POST /api/projects` 也预检（不消耗次数）。新增 `GET /api/quota`。
+    - 前端：`use-quota.ts`（模块级 store），首页和聊天输入框下方显示“今日剩余 N 次”，每次 run 请求结束后刷新；用完时显示原因并禁用发送。429 的卡片不带重试。
+    - 被中断的调用也计 tokens（Step 3 的待办）：`AgentTurn` 按字符估算还没上报用量的调用，模型上报后用真实值替换。
+  - **健壮性**：
+    - 僵尸 run：一条语句把状态改为 failed，同时写一张“这次生成意外中断了，没有完成。”错误卡片（能还原请求时可重试）。创建 run 时清理全站，打开工作区时清理本项目。
+    - LLM 瞬时错误重试：行为原本就是 `maxRetries: 1`；这一步给 provider 加了可注入的 `fetch`，用脚本化的网络证明 503 只重试一次、400 不重试，日志里没有 key。
+    - 统一错误格式：逐个复核路由，除 SSE 流以外的错误都经过 `jsonError`；`jsonError` 支持额外的响应头。
+    - 新增根目录的 `error.tsx`（“页面出错了”，重试 / 回到首页，不显示错误详情）和 `not-found.tsx`（“页面不存在”）。
+  - **小屏**（< 768px）：单栏，顶栏下方是“对话 / 预览”切换；两个面板都保持挂载。发起 run 时切到对话，产出新版本时“预览”上出现小圆点，“查看”会切到预览。顶栏按钮只显示图标。
+  - **日志**：run 结束时的结构化日志原本就有（Step 3）。新增 429 的 `event: quota` 日志；所有错误日志都经过 `redactSecrets`（`src/lib/redact.ts`）。
+  - **归属检查**：6 处重复的检查合并为 `findOwnedProject`（`src/lib/api-server.ts`），所有路由和 `loadWorkspace` 都改用它。
+- 安全自查：
+
+  | 项 | 结论 | 依据 |
+  |---|---|---|
+  | 写操作校验归属 | ✅ | runs、restore、publish（POST / DELETE）都经过 `findOwnedProject`，只读的项目和版本路由也是；他人、没有 cookie、id 不合法都返回 404，且不查库。`ownership.test.ts` 加各路由的测试。 |
+  | iframe sandbox | ✅ | 值只在 `PREVIEW_SANDBOX` 定义一份：`allow-scripts allow-forms allow-modals allow-popups`。工作区和公开页都通过 `PreviewFrame` 使用它。单测确认不含 `allow-same-origin`，也不含任何 `allow-top-navigation*`。 |
+  | postMessage 三重校验 | ✅ | `acceptBridgeEvent`：`event.source === iframe.contentWindow`、`event.origin === "null"`、`data.__atoms === 1`，再用 zod 校验。每个条件都有单测。 |
+  | Markdown 不渲染原始 HTML | ✅ | 只有 `components/common/markdown.tsx` 使用 react-markdown，没有 rehype-raw，HTML 会被转义；全仓库没有 `dangerouslySetInnerHTML`。 |
+  | key 不进日志和 SSE | ✅ | key 只在 `env.ts` 和 `llm/provider.ts`（都是 server-only）中读取。日志里的错误文本都经过 `redactSecrets`；SSE 里的错误文案都来自固定表。构建后检查客户端 bundle，见验证结果。 |
+  | IP 只存哈希 | ✅ | `runs.ip_hash = sha256(salt + ip)`；日志（包括 quota 行）不含 IP 和匿名 ID。Vercel 会覆盖客户端传来的 `X-Forwarded-For`，伪造这个头绕不过按 IP 的限流（已写进 §4）。 |
+  | `/dev/*` 生产环境 404 | ✅ | `src/app/dev/layout.tsx` 在生产构建中调用 `notFound()`，见验证结果。 |
+
+- 与 SPEC 的差异及原因（SPEC 已同步：§1.2、§2.2、§3、§4、§6.1、§6.3、§10、§11）：
+  - `POST /api/projects` 也检查额度，但不消耗：用完时不该再创建一个无法生成的空项目。
+  - 全站 token 预算给每个运行中的 run 预留 3 万 tokens：run 结束时才记账，不预留的话，同时发起的一批 run 都会通过。
+  - 估算的 tokens 只在收到第一段输出之后才计入：在第一个 token 之前就失败的调用（例如 401）多半没有计费，不该占用预算。估算值只记入 runs，消息上显示的仍是模型上报的用量。
+  - 僵尸 run 改为写一张错误卡片（SPEC 原来只写“标记为 failed”），不然用户回到项目时看不到发生了什么。fix 触发的僵尸卡片不带重试：issues 无法从聊天文字还原。
+  - `repo.startRun` 的 `quota` 参数是必填的（可以为 null）：生产路由必须显式给出额度条件，测试里传 null。
+  - Next 16.5 的 `error.tsx` props 是 `{ error, retry }`，不是旧版本的 `reset`。
+- 已知问题 / 待办：
+  - 全站统计（tokens、运行中的 run 数）按 `started_at` 扫描 runs 表，没有单列索引。以 demo 的数据量没问题；runs 多起来以后加 `(started_at)` 索引。
+  - 所有 run 的创建在 advisory lock 上串行化，锁只在一个 batch 内持有（毫秒级）。demo 的并发量下不是瓶颈。
+  - 本地开发时所有请求来自同一个地址，共用一个 IP 桶；线上按真实 IP 统计。
+  - tokens 估算按每 3 个字符算 1 个 token，对代码大致准确，对中文偏少。
+  - 失败和取消的 run 也计入次数，包括因为模型服务出错而失败的 run。
+  - 创建空项目不单独限流：只要还有次数，就可以创建任意多个没有 run 的项目。
+  - 服务器崩溃后，最多 6 分钟内项目仍显示为“生成中”，之后才出现中断卡片。
+- 验证结果：
+  - `pnpm typecheck && pnpm lint && pnpm test` 全部通过（42 个测试文件，670 个用例）。
+  - 新增测试：
+    - 限流计算：UTC 日界、个人和 IP 取较小值、最小为 0、预算加运行中预留、两种错误码的先后、文案、`toQuotaDTO`。
+    - 统一错误格式：每个错误码的状态码、响应体结构、`no-store`、额外的 `Retry-After` 头；`readApiError` 能读回自己的格式，遇到非 JSON 或结构不对时返回 null。
+    - 归属检查：本人、他人、没有 cookie、id 不合法时不查库、项目不存在。
+    - 路由：个人超限、IP 超限、预算用完都返回 429 并带 `Retry-After`，不建 run、不写消息；昨天的 run 不计入；预检通过但被 SQL 兜底拦下时返回 429；他人的项目先返回 404 而不是 429；创建项目时额度用完返回 429；`GET /api/quota`。
+    - 僵尸：清理后出现可重试的错误卡片，第二次加载不会重复。
+    - 其他：打码、sandbox 常量、`acceptBridgeEvent`、503 只重试一次、tokens 估算、小屏的 store 状态、429 卡片不带重试。
+  - 中间提交 `0a3f984`、`ee3c06f`、`8158f5d`、`c3b81d3` 分别单独检出，typecheck、lint、test 都通过（依次 615、654、661、661 个用例）。
+  - 本地实测（dev 库，`MOCK_LLM=1`，阈值只在命令行覆盖：`RATE_LIMIT_RUNS_PER_DAY=2 RATE_LIMIT_RUNS_PER_IP_PER_DAY=1000`，没有改 `.env.local`，所以不需要恢复）：
+    - **严格并发**：同一个身份建 5 个项目，同时发出 5 个 `POST /runs`：恰好 2 个 200，3 个 429，这 3 个都是被 SQL 兜底拦下的（预检时都还剩次数）。被拒的项目没有消息、没有遗留的 run；之后再创建项目返回 429。
+    - **阈值 2 的界面**（headless Chrome，9 项全部通过）：首页显示“今日剩余 2 次” → 生成 v1 后剩 1 次 → 在标签页 B 改出 v2，剩 0 次，发送按钮被禁用 → 仍显示“剩 1 次”的标签页 A 发送时出现“今日体验次数已用完…”的卡片，没有“重试”，剩余次数刷新为 0，界面回到空闲 → 首页的“开始生成”被禁用 → 控制台没有报错。
+    - **手机**（390×844，触摸，iPhone UA；15 项全部通过）：没有横向溢出；单栏；生成时在“对话”里看进度；“预览”上出现小圆点；切到预览后应用可以用触摸操作（加一笔账 4 → 5）；改出 v2；顶栏放得下；发布弹层在屏幕内；公开页全屏；控制台没有报错。
+    - **僵尸**（5 项全部通过，另有 3 次刷新确认）：
+      - 新身份建项目并发起 run。Alex 写文件时，用 `kill -9` 杀掉 dev 服务器：客户端仍连着，所以模拟的是崩溃，而不是取消。
+      - 重启服务器，过 6 分钟后在 headless Chrome 里打开项目：
+        - 出现“这次生成意外中断了，没有完成。”的卡片和“重试”，Mike 已完成的计划仍在，工作区是空闲状态；
+        - 点“重试”生成出 v1；
+        - 之后连续刷新 3 次，卡片始终只有 1 张；
+        - 崩溃的 run 和重试各计 1 次，所以剩余次数显示已用完；
+        - 控制台没有报错。
+    - **生产模式**（6 项全部通过）：在 HEAD 的独立 worktree 里执行 `next build && next start`，不带 `.env.local`。
+      - `/dev/runtime-lab` 和不存在的路由都返回 404，显示新的“页面不存在”页面。
+      - 页面渲染出错时显示 `error.tsx` 的“页面出错了”，不显示错误详情；点“重试”会重新渲染，没有客户端异常。用来触发错误的页面只在那个 worktree 里临时添加，没有提交。
+      - 客户端 bundle（`.next/static`）里没有 `OPENROUTER` 和 `sk-or-`。
 
 <!--
 ### Step N — 标题（YYYY-MM-DD）

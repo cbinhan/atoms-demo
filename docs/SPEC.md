@@ -85,7 +85,16 @@
 
 代码 Tab：左边文件列表，右边只读代码视图；生成过程中自动选中正在写的文件。
 
-小屏（宽度 < 768px）时改成单栏，顶部用切换按钮在“对话”和“预览”之间切换，保证手机上也能走完主流程。
+小屏（宽度 < 768px）时改成单栏，顶部用切换按钮在“对话”和“预览”之间切换，保证手机上也能走完主流程：
+
+- 两个面板都保持挂载，切换只是隐藏另一个：预览 iframe 不会重载，输入框里的文字也不会丢。“预览”面板里仍然是“预览 / 代码 / 版本”三个 Tab。
+- 发起 run 时自动切到“对话”，以便看到进度。产出新版本或恢复版本时，如果当前在“对话”，“预览”按钮上显示一个小圆点，切过去后消失。版本卡片和版本 Tab 里的“查看”会切到“预览”。
+- 顶栏的“首页”和“导出代码”只显示图标（保留 `aria-label`）；输入框下方不显示快捷键提示。
+- 用 `matchMedia('(max-width: 767px)')` 判断。服务端渲染按宽屏输出，挂载后再切换。
+
+首页和聊天的输入框下方显示“今日剩余 N 次”；用完时改为显示原因，发送按钮不可用（§10）。
+
+出错页面：根目录的 `error.tsx` 显示“页面出错了”，带“重试”和“回到首页”，不显示错误详情；`not-found.tsx` 显示“页面不存在”。
 
 ---
 
@@ -113,13 +122,17 @@
 ```
 src/
   app/          page.tsx  project/[id]/page.tsx  p/[slug]/page.tsx  dev/runtime-lab/page.tsx  api/…
+                error.tsx  not-found.tsx
   components/   ui/（shadcn） home/ chat/ workspace/ preview/（preview-frame.tsx） published/（公开页） common/
   hooks/        use-run.ts  use-preview-bridge.ts  use-versions.ts（查看与恢复版本）
                 use-publish.ts（发布与下线的请求）  use-export.ts（导出 ZIP）
+                use-quota.ts（今日剩余次数，首页和工作区共用）  use-media-query.ts（窄屏判断）
   stores/       workspace-store.ts
   lib/
-    env.ts  identity.ts  ratelimit.ts  slug.ts（slug 生成与校验，前后端共用）  text.ts
-    api-error.ts（统一错误格式）  api-server.ts（路由共用的小工具）  workspace.ts（加载工作区数据）
+    env.ts  identity.ts  ratelimit.ts（额度计算，纯函数，前后端共用）  slug.ts（slug 生成与校验，前后端共用）  text.ts
+    redact.ts（日志里的错误文本打码）
+    api-error.ts（统一错误格式）  api-server.ts（路由共用的小工具：归属检查 findOwnedProject、额度检查）
+    workspace.ts（加载工作区数据）
     run-signal.ts（run 的中止信号：客户端断开或软超时）
     versions.ts（恢复版本：不是 run，依赖注入 repo）
     publish.ts（发布、下线、读取已发布版本：依赖注入 repo）
@@ -187,7 +200,9 @@ docs/
 **不变量**
 
 - 同一个项目同一时间最多只有一个 running 的 run。超过 6 分钟仍是 running 的视为僵尸，标记为 failed。
-  - 由部分唯一索引 `runs_one_running_per_project_idx`（`project_id`，条件 `status = 'running'`）保证。创建 run 时先把同项目的僵尸标成 failed 再插入；唯一约束冲突表示已有 run 在跑，接口返回 409 `busy`。
+  - 由部分唯一索引 `runs_one_running_per_project_idx`（`project_id`，条件 `status = 'running'`）保证。唯一约束冲突表示已有 run 在跑，接口返回 409 `busy`。
+  - 僵尸在两处清理：创建 run 时，在同一个 batch 里先清理全站的僵尸（这样“运行中”的计数才准确，见 §10）；打开工作区时（`loadWorkspace`）清理本项目的僵尸，用户回到一个中断过的项目时马上能看到结果。
+  - 清理是一条语句：把状态改为 failed，同时为每个被改掉的 run 写一张 `role=system, kind=error` 的卡片，内容为“这次生成意外中断了，没有完成。”，code 为 `internal`。由用户消息触发的 run 会从同一个 run 的用户消息还原请求，可以重试；fix 触发的 run 没法还原 issues，卡片不带重试。只有真正改了状态的语句才写卡片，所以并发清理也不会产生重复卡片。
   - run 的终态只在它仍是 running 时写入，迟到的写入不会覆盖已有的终态。
 - 消息的 `created_at` 由应用侧生成，同一个 run 内严格递增。原因：同一个 batch 里的语句共用数据库的 `now()`，交给数据库生成的话，一起写入的消息没有先后。id 也在应用侧生成，这样 `agent.started` 里的 `messageId` 就是落库后的 id。
 - 版本只增不删。恢复的做法是把旧快照复制成一个新版本。恢复不是 run：它的版本卡片消息 `run_id` 为空。
@@ -197,7 +212,8 @@ docs/
 
 - middleware 给首次访问者设置 cookie `atoms_aid`：UUID v4，httpOnly，`sameSite=lax`，生产环境加 `secure`，有效期 1 年。
 - `getOwnerId()` 读取这个 cookie。`getIpHash()` 取 `x-forwarded-for` 的第一段，存 `sha256(salt + ip)`，不存原始 IP。
-- 写操作（发起 run、恢复、发布、下线）要求 `project.owner_id === aid`，否则返回 404，不暴露项目是否存在。
+  - Vercel 会覆盖客户端传来的 `X-Forwarded-For`，所以第一段就是真实的客户端 IP，伪造这个请求头绕不过按 IP 的限流。本地开发时所有请求来自同一个地址，落在同一个 IP 桶里。
+- 写操作（发起 run、恢复、发布、下线）要求 `project.owner_id === aid`，否则返回 404，不暴露项目是否存在。所有路由和 `loadWorkspace` 都通过 `findOwnedProject`（`lib/api-server.ts`）检查：没有 cookie 或 id 不是 UUID 时直接返回 null，不查库。
 - 非所有者只能通过 `/p/<slug>` 访问已发布的版本。
 
 ---
@@ -354,6 +370,7 @@ GET    /api/projects/:id/versions/:vid          某个版本的文件
 POST   /api/projects/:id/versions/:vid/restore  恢复为新版本，返回新版本、文件、项目和版本卡片消息；有 running 的 run 时 409 busy
 POST   /api/projects/:id/publish                发布或更新发布，返回 {project}；没有版本时 400 validation_error
 DELETE /api/projects/:id/publish                下线，返回 {project}；已下线时照常返回（幂等）
+GET    /api/quota                               今日额度 {remaining, blocked, resetsAt}（§10）
 GET    /api/health
 ```
 
@@ -371,7 +388,7 @@ runs 路由的配置：`maxDuration = 300`，内部软超时为 280 秒。运行
 
 `GET /api/projects/:id` 带上版本列表，版本 Tab 不需要单独加载；之后由 `version.created` 和恢复的返回值增量更新。`GET /versions` 仍然提供。
 
-`GET /api/projects/:id` 里的 `activeRun` 是仍在运行的 run（`{ id, startedAt }` 或 null），客户端据此判断是否要等待（见 §6.3）。`POST /api/projects` 用 prompt 的前 20 个字作为临时标题，Mike 定名后覆盖。
+`GET /api/projects/:id` 里的 `activeRun` 是仍在运行的 run（`{ id, startedAt }` 或 null），客户端据此判断是否要等待（见 §6.3）。`POST /api/projects` 用 prompt 的前 20 个字作为临时标题，Mike 定名后覆盖。它也检查额度（不消耗次数）：用完时返回 429，不创建一个无法生成的空项目。
 
 ### §6.2 SSE 事件
 
@@ -415,9 +432,9 @@ DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`mess
 
 1. 校验入参。
 2. 检查归属。
-3. 限流（§10）。
+3. 限流（§10）：先用一次查询预检，超限直接返回 429。
 4. 检查并发：已有 running 的 run 时返回 409 `busy`。
-5. 创建 run，用户消息落库。`trigger='fix'` 时也落库一条用户消息，内容由 `fixRequestText(issues, message)` 生成（“请修复以下 N 个问题：”加逐条 `文件:行号 message`），这样聊天里看得到这次修复是谁、为什么发起的，它也会进入后续轮次的“最近 3 轮”。客户端发出请求时先显示同样的文字。
+5. 创建 run，用户消息落库。这一步在同一个 batch 里再按额度兜底一次（§10），被兜底拦下时也返回 429。`trigger='fix'` 时也落库一条用户消息，内容由 `fixRequestText(issues, message)` 生成（“请修复以下 N 个问题：”加逐条 `文件:行号 message`），这样聊天里看得到这次修复是谁、为什么发起的，它也会进入后续轮次的“最近 3 轮”。客户端发出请求时先显示同样的文字。
 6. 每个 agent 结束时，它的消息落库。
 7. 产出版本时，先写库再发 `version.created`。
 8. 最后更新 run 的状态。
@@ -433,7 +450,7 @@ DTO 与 §3 的表对应，去掉 `owner_id`、`ip_hash` 等内部字段。`mess
   - 客户端停止或连接中断后，服务端还需要一点时间收尾。客户端进入“等待”状态，轮询 `GET /api/projects/:id`，等 `activeRun` 为空后用服务端数据替换本地状态。页面加载时发现 `activeRun` 不为空也这样处理。
 - **落库的系统消息**：失败时一条 `role=system, kind=error`（`data` 里有错误码、是否可重试和原请求，刷新后仍能重试）；取消时一条 `role=system, kind=text`，内容是“已停止”；产出版本时一条 `kind=version` 的版本卡片消息。
 - **LLM 瞬时错误**：在第一个 token 到达前自动重试 1 次（AI SDK 的 `maxRetries: 1`）。
-- **所有失败**都要告诉用户原因，并提供“重试”（用同一个请求体重发）。请求在创建 run 之前就被拒绝时（校验失败、409 等），错误卡片只显示在当前页面，不落库。
+- **所有失败**都要告诉用户原因，并提供“重试”（用同一个请求体重发）。请求在创建 run 之前就被拒绝时（校验失败、409、429 等），错误卡片只显示在当前页面，不落库。其中校验失败、`not_found`、`rate_limited`、`budget_exceeded` 的卡片不带重试：原样重发不会有不同的结果。
 
 ---
 
@@ -664,20 +681,26 @@ type Issue = {
 
 ## §10 稳定性、成本与安全
 
-- **限流**：按自然日（UTC）统计每个匿名 ID 和每个 IP 的 run 数，以及全站 token 总量，阈值见 §2.3。超限时返回 429，提示要友好，例如“今日体验次数已用完，明天再来”。前端显示“今日剩余 N 次”。
+- **限流**：按自然日（UTC，即北京时间 8:00 重置）统计每个匿名 ID 和每个 IP 的 run 数，以及全站 token 总量，阈值见 §2.3。
+  - 口径：run 数是当天 `started_at` 之后的 runs 行数，失败和取消的也计入。token 是当天所有 run 的 `tokens_in + tokens_out`，再给每个仍在运行（6 分钟内）的 run 预留 30,000（`IN_FLIGHT_TOKEN_RESERVE`）：run 结束时才记账，不预留的话，同时发起的一批 run 看到的都是它们开始前的余额。
+  - 计算在 `lib/ratelimit.ts`（纯函数，前后端共用）。`checkQuota` 先看个人维度：匿名 ID 或 IP 任一用完都返回 `rate_limited`，用同一句文案，不透露是哪一个；再看全站预算，返回 `budget_exceeded`。
+  - 严格执行：路由先预检，超限直接返回 429。`repo.startRun` 在一个 batch（Neon HTTP 上是一个事务）里依次执行 `pg_advisory_xact_lock`（所有 run 的创建串行化，锁只在这个 batch 内持有）、清理全站僵尸、`INSERT … SELECT … WHERE <和 checkQuota 相同的条件>`；用户消息只在 run 插入成功时写入。用量子查询和 `getQuotaUsage` 由同一个函数生成，口径一致。并发请求不会超出阈值。
+  - 429 的响应体是统一错误格式，文案是“今日体验次数已用完，明天再来吧（每天北京时间 8:00 重置）。”或“今天的全站体验额度已经用完，明天再来吧（每天北京时间 8:00 重置）。”，带 `Retry-After`（距下一个 UTC 零点的秒数），并输出一行 `{"event":"quota","code","route"}` 日志（不含 IP 和匿名 ID）。
+  - 前端通过 `GET /api/quota` 在首页和聊天输入框下方显示“今日剩余 N 次”，每次 run 请求结束（无论成功还是被拒）后刷新；用完时显示原因并禁用发送。服务端始终是最终依据。
+  - 没有上报用量的调用（停止、超时、出错时中断的调用）按字符估算 tokens：输入加上已收到的输出，每 3 个字符算 1 个 token，向上取整。只有收到第一段输出之后才计入，在第一个 token 之前就失败的调用（例如 401）不计。估算值只记入 runs，消息上显示的仍是模型上报的用量。
 - **单次上限**：
   - Alex：`maxOutputTokens = 20000`
   - Mike：`2000`
   - 用户消息：≤ 4000 字
 - **API 规范**：所有入参用 zod 校验；错误统一返回 `{ error: { code, message } }`；提供 `error.tsx` 和 `not-found.tsx`。
 - **安全要求**：
-  - 遵守 iframe 规则（§8.4）和 postMessage 校验（§8.4）。
+  - 遵守 iframe 规则（§8.4）和 postMessage 校验（§8.4）。sandbox 的值只在 `PREVIEW_SANDBOX`（`runtime/contract.ts`）定义一份；三项校验加 zod 在 `acceptBridgeEvent`（`runtime/bridge-messages.ts`）里，都有单测。
   - Markdown 不渲染原始 HTML。
   - API key 只在服务端使用，不能出现在日志和 SSE 里。
   - IP 只存哈希。
   - `/dev/*` 在生产环境返回 404。
 - **安全响应头**（在 `next.config` 中配置）：`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`、`X-Frame-Options: SAMEORIGIN`。
-- **日志**：每个 run 结束时输出一行结构化日志，包含 runId、projectId、status、耗时、tokens、模型。
+- **日志**：每个 run 结束时输出一行结构化日志，包含 runId、projectId、trigger、status、error、耗时、tokens、模型；429 时输出一行 `event: quota`。日志里的错误文本都经过 `redactSecrets`（`lib/redact.ts`）：打码 `sk-…`、`Bearer …` 和数据库连接串，最长 500 字。
 
 ---
 
@@ -686,7 +709,7 @@ type Issue = {
 **单测（Vitest，必须写）**
 
 - 解析器（含分块模糊测试）、applyChanges、assemble（含 lineMap）、bridge 消息 schema、staticCheck
-- mergePlan、上下文构建、slug、限流计算
+- mergePlan、上下文构建、slug、限流计算、统一错误格式、归属检查（`findOwnedProject`）
 - 发布：权限（非所有者 404、没有版本 400）、slug 冲突重试、“当前版本是否比已发布版本新”
 - 导出：vendor 路径改写、zip 内容清单（含 README）
 - SSE 客户端解析
